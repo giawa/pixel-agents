@@ -13,7 +13,8 @@ export type GenericAgentEvent =
   | GenericToolStart
   | GenericToolEnd
   | GenericTurnEnd
-  | GenericPermissionRequest;
+  | GenericPermissionRequest
+  | GenericTaskUpdate;
 
 export interface GenericSessionStart {
   kind: 'sessionStart';
@@ -25,6 +26,8 @@ export interface GenericSessionStart {
   palette?: number;
   /** Hue shift in degrees (0-360). Rotates the base palette colors. */
   hueShift?: number;
+  /** Nickname shown over the character (wins over the cast name in labels). */
+  nickname?: string;
 }
 
 export interface GenericSessionEnd {
@@ -57,4 +60,10 @@ export interface GenericTurnEnd {
 
 export interface GenericPermissionRequest {
   kind: 'permissionRequest';
+}
+
+export interface GenericTaskUpdate {
+  kind: 'taskUpdate';
+  /** Short task summary shown as the character's nickname label. */
+  summary: string;
 }

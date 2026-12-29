@@ -260,4 +260,66 @@ describe('Generic Agent API', () => {
     });
     expect(res.status).toBe(400);
   });
+
+  it('sessionStart accepts a nickname', async () => {
+    const config = await server.start({ store, runtime });
+    server.onGenericAgentEvent((agentId, event) => {
+      handler.handleEvent(agentId, event);
+    });
+
+    await postGenericEvent(config.port, config.token, 'agent-nick', {
+      kind: 'sessionStart',
+      agentName: 'Hermes (slack)',
+      nickname: 'Fix login bug',
+    });
+
+    const agent = [...store.values()].find((a) => a.directoryName === 'Hermes (slack)');
+    expect(agent?.nickname).toBe('Fix login bug');
+  });
+
+  it('taskUpdate sets the nickname and broadcasts agentNickname', async () => {
+    const config = await server.start({ store, runtime });
+    server.onGenericAgentEvent((agentId, event) => {
+      handler.handleEvent(agentId, event);
+    });
+    const broadcasts: Record<string, unknown>[] = [];
+    vi.spyOn(store, 'broadcast').mockImplementation((msg) => {
+      broadcasts.push(msg);
+    });
+
+    await postGenericEvent(config.port, config.token, 'agent-task', {
+      kind: 'sessionStart',
+      agentName: 'Hermes (cli)',
+    });
+    const agent = [...store.values()].find((a) => a.directoryName === 'Hermes (cli)');
+    expect(agent).toBeDefined();
+
+    const res = await postGenericEvent(config.port, config.token, 'agent-task', {
+      kind: 'taskUpdate',
+      summary: 'Review pull request #42',
+    });
+    expect(res.status).toBe(200);
+
+    const stored = store.get(agent!.id);
+    expect(stored?.nickname).toBe('Review pull request #42');
+    expect(broadcasts).toContainEqual({
+      type: 'agentNickname',
+      id: agent!.id,
+      nickname: 'Review pull request #42',
+    });
+  });
+
+  it('taskUpdate for an unknown agent is a no-op', async () => {
+    const config = await server.start({ store, runtime });
+    server.onGenericAgentEvent((agentId, event) => {
+      handler.handleEvent(agentId, event);
+    });
+
+    const res = await postGenericEvent(config.port, config.token, 'ghost-agent', {
+      kind: 'taskUpdate',
+      summary: 'Nothing here',
+    });
+    expect(res.status).toBe(200);
+    expect(store.size).toBe(0);
+  });
 });

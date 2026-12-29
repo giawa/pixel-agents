@@ -755,6 +755,9 @@ export function useExtensionMessages(
             os.clearPermissionBubble(subId);
           }
         }
+      } else if (msg.type === 'agentNickname') {
+        // Live nickname update (e.g. a generic agent's task summary).
+        os.setAgentNickname(msg.id as number, msg.nickname as string | undefined);
       } else if (msg.type === 'subagentToolStart') {
         const id = msg.id as number;
         const parentToolId = msg.parentToolId as string;

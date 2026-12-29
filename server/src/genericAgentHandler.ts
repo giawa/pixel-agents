@@ -57,6 +57,8 @@ export class GenericAgentHandler {
         return this.handleTurnEnd(clientAgentId, event);
       case 'permissionRequest':
         return this.handlePermissionRequest(clientAgentId);
+      case 'taskUpdate':
+        return this.handleTaskUpdate(clientAgentId, event);
     }
   }
 
@@ -90,6 +92,7 @@ export class GenericAgentHandler {
       jsonlFile: '',
       lastDataAt: Date.now(),
       directoryName: event.agentName,
+      nickname: event.nickname,
       palette: event.palette,
       hueShift: event.hueShift,
     });
@@ -258,6 +261,39 @@ export class GenericAgentHandler {
     this.store.broadcast({
       type: 'agentToolPermission',
       id: internalId,
+    });
+  }
+
+  /**
+   * Handle taskUpdate: set the character's nickname to a short task summary
+   * and broadcast the live label update.
+   */
+  private handleTaskUpdate(
+    clientAgentId: string,
+    event: Extract<GenericAgentEvent, { kind: 'taskUpdate' }>,
+  ): void {
+    const internalId = this.agentIdMap.get(clientAgentId);
+    if (internalId === undefined) {
+      if (debug) {
+        console.log(
+          `[Pixel Agents] Generic API: Agent "${clientAgentId}" not found, ignoring taskUpdate`,
+        );
+      }
+      return;
+    }
+
+    const agent = this.store.get(internalId);
+    if (!agent) return;
+
+    const nickname = event.summary.trim() || undefined;
+    agent.nickname = nickname;
+    this.store.set(internalId, agent);
+    this.store.persist();
+
+    this.store.broadcast({
+      type: 'agentNickname',
+      id: internalId,
+      nickname,
     });
   }
 

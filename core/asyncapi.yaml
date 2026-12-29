@@ -91,6 +91,7 @@ components:
         - $ref: '#/components/schemas/AgentToolsClear'
         - $ref: '#/components/schemas/AgentToolPermission'
         - $ref: '#/components/schemas/AgentToolPermissionClear'
+        - $ref: '#/components/schemas/AgentNickname'
         # Sub-agent activity
         - $ref: '#/components/schemas/SubagentToolStart'
         - $ref: '#/components/schemas/SubagentToolDone'
@@ -477,6 +478,19 @@ components:
           const: agentToolPermissionClear
         id:
           type: integer
+
+    AgentNickname:
+      description: Live nickname (task summary) update for a character.
+      type: object
+      additionalProperties: false
+      required: [type, id]
+      properties:
+        type:
+          const: agentNickname
+        id:
+          type: integer
+        nickname:
+          type: string
 
     SubagentToolStart:
       description: Sub-agent (e.g. Task) started a tool.
