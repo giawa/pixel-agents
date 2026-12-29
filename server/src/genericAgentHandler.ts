@@ -16,10 +16,27 @@ import type { GenericAgentEvent } from '../../core/src/genericAgent.js';
 import type { AgentRuntime } from './agentRuntime.js';
 import { createAgentState } from './agentState.js';
 import type { AgentStateStore } from './agentStateStore.js';
+import { NICKNAME_MAX_LENGTH } from './constants.js';
 import { assignPaletteIfNeeded } from './paletteAssigner.js';
 import { cancelPermissionTimer, cancelWaitingTimer } from './timerManager.js';
 
 const debug = process.env.PIXEL_AGENTS_DEBUG !== '0';
+
+const CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
+
+/**
+ * Normalize a nickname coming from the Generic Agent API: must be a string,
+ * trimmed, free of control characters, capped at NICKNAME_MAX_LENGTH.
+ * Returns undefined for anything blank or malformed (clears the nickname).
+ */
+function sanitizeNickname(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed || CONTROL_CHARS.test(trimmed)) return undefined;
+  return trimmed.length > NICKNAME_MAX_LENGTH
+    ? trimmed.slice(0, NICKNAME_MAX_LENGTH - 1) + '…'
+    : trimmed;
+}
 
 /**
  * Handles generic agent events from external tools.
@@ -57,6 +74,8 @@ export class GenericAgentHandler {
         return this.handleTurnEnd(clientAgentId, event);
       case 'permissionRequest':
         return this.handlePermissionRequest(clientAgentId);
+      case 'taskUpdate':
+        return this.handleTaskUpdate(clientAgentId, event);
     }
   }
 
@@ -74,6 +93,12 @@ export class GenericAgentHandler {
           `[Pixel Agents] Generic API: Agent "${clientAgentId}" already exists, ignoring sessionStart`,
         );
       }
+      // A reconnecting bridge may carry a fresher nickname on sessionStart;
+      // route it through the nickname-update path so it is not silently lost.
+      const nickname = sanitizeNickname(event.nickname);
+      if (nickname) {
+        this.applyNickname(clientAgentId, nickname);
+      }
       return;
     }
 
@@ -90,6 +115,7 @@ export class GenericAgentHandler {
       jsonlFile: '',
       lastDataAt: Date.now(),
       directoryName: event.agentName,
+      nickname: sanitizeNickname(event.nickname),
       palette: event.palette,
       hueShift: event.hueShift,
     });
@@ -258,6 +284,49 @@ export class GenericAgentHandler {
     this.store.broadcast({
       type: 'agentToolPermission',
       id: internalId,
+    });
+  }
+
+  /**
+   * Handle taskUpdate: set the character's nickname to a short task summary
+   * and broadcast the live label update.
+   */
+  private handleTaskUpdate(
+    clientAgentId: string,
+    event: Extract<GenericAgentEvent, { kind: 'taskUpdate' }>,
+  ): void {
+    if (typeof event.summary !== 'string') return;
+    const nickname = sanitizeNickname(event.summary);
+    this.applyNickname(clientAgentId, nickname);
+  }
+
+  /**
+   * Set a character's nickname and broadcast the live label update.
+   * Generic agents are never restored from persistence (their jsonlFile is
+   * empty and restore skips them), so no persist is needed here; the live
+   * store is what existingAgents/existingAgentNicknames replay from.
+   */
+  private applyNickname(clientAgentId: string, nickname: string | undefined): void {
+    const internalId = this.agentIdMap.get(clientAgentId);
+    if (internalId === undefined) {
+      if (debug) {
+        console.log(
+          `[Pixel Agents] Generic API: Agent "${clientAgentId}" not found, ignoring nickname update`,
+        );
+      }
+      return;
+    }
+
+    const agent = this.store.get(internalId);
+    if (!agent) return;
+
+    if (agent.nickname === nickname) return;
+    agent.nickname = nickname;
+
+    this.store.broadcast({
+      type: 'agentNickname',
+      id: internalId,
+      nickname,
     });
   }
 
