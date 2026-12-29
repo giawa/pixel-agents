@@ -1,8 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { StateAdapter } from '../../core/src/adapter.js';
+import type { PersistedAgent } from '../../core/src/schemas.js';
 import { AgentStateStore } from '../src/agentStateStore.js';
-import type { AgentState, PersistedAgent } from '../src/types.js';
+import type { AgentState } from '../src/types.js';
 
 function createMockAdapter(): StateAdapter {
   return {
@@ -10,6 +11,8 @@ function createMockAdapter(): StateAdapter {
     saveAgents: vi.fn(),
     loadSeats: vi.fn(() => ({})),
     saveSeats: vi.fn(),
+    loadCardOrder: vi.fn(() => []),
+    saveCardOrder: vi.fn(),
     getSetting: <T>(_k: string, d: T): T => d,
     setSetting: vi.fn<(key: string, value: unknown) => void>(),
   };
@@ -30,8 +33,9 @@ function createTestAgent(overrides: Partial<AgentState> = {}): AgentState {
     activeToolNames: new Map(),
     activeSubagentToolIds: new Map(),
     activeSubagentToolNames: new Map(),
-    backgroundAgentToolIds: new Set(),
+    backgroundSpawns: new Map(),
     isWaiting: false,
+    turnStatus: 'waiting for input',
     permissionSent: false,
     hadToolsInTurn: false,
     lastDataAt: 0,
@@ -147,7 +151,7 @@ describe('AgentStateStore', () => {
           sessionId: 'sess-1',
           projectDir: '/proj',
           jsonlFile: '/proj/sess-1.jsonl',
-          folderName: 'my-folder',
+          directoryName: 'my-directory',
           teamName: 'team-a',
           agentName: undefined,
           isTeamLead: true,
@@ -165,7 +169,7 @@ describe('AgentStateStore', () => {
       expect(saved[0].terminalName).toBe('');
       expect(saved[0].projectDir).toBe('/proj');
       expect(saved[0].jsonlFile).toBe('/proj/sess-1.jsonl');
-      expect(saved[0].folderName).toBe('my-folder');
+      expect(saved[0].directoryName).toBe('my-directory');
       expect(saved[0].teamName).toBe('team-a');
       expect(saved[0].isTeamLead).toBe(true);
     });
@@ -280,6 +284,45 @@ describe('AgentStateStore', () => {
       store.set(1, createTestAgent({ id: 1 }));
       expect(cb1).toHaveBeenCalledOnce();
       expect(cb2).toHaveBeenCalledOnce();
+    });
+  });
+
+  describe('setAgentStatus', () => {
+    it('records the turn on the agent, tells every office, and announces each report', () => {
+      store.set(1, createTestAgent({ id: 1 }));
+      const broadcasts: Array<Record<string, unknown>> = [];
+      const reports: Array<[number, string]> = [];
+      store.on('broadcast', (m) => broadcasts.push(m));
+      store.on('agentStatus', (id, status) => reports.push([id, status]));
+
+      store.setAgentStatus(1, { active: true });
+      expect(store.get(1)?.turnStatus).toBe('active');
+      store.setAgentStatus(1, { active: false, awaitingInput: true });
+      expect(store.get(1)?.turnStatus).toBe('waiting for input');
+      store.setAgentStatus(1, { active: false, awaitingInput: false });
+      expect(store.get(1)?.turnStatus).toBe('done');
+      store.setAgentStatus(1, { active: false, awaitingInput: false });
+
+      expect(broadcasts).toEqual([
+        { type: 'agentStatus', id: 1, status: 'active' },
+        { type: 'agentStatus', id: 1, status: 'waiting', awaitingInput: true },
+        { type: 'agentStatus', id: 1, status: 'waiting', awaitingInput: false },
+        { type: 'agentStatus', id: 1, status: 'waiting', awaitingInput: false },
+      ]);
+      // Repeats included: a follower decides what a repeat means.
+      expect(reports).toEqual([
+        [1, 'active'],
+        [1, 'waiting for input'],
+        [1, 'done'],
+        [1, 'done'],
+      ]);
+    });
+
+    it('still tells the offices about an agent no longer in the store', () => {
+      const broadcasts: Array<Record<string, unknown>> = [];
+      store.on('broadcast', (m) => broadcasts.push(m));
+      store.setAgentStatus(9, { active: true });
+      expect(broadcasts).toEqual([{ type: 'agentStatus', id: 9, status: 'active' }]);
     });
   });
 });

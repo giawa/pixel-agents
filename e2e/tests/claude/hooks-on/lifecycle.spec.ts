@@ -3,7 +3,7 @@ import path from 'path';
 
 import { expect, test } from '../../../fixtures/pixel-agents';
 import {
-  idlePrompt,
+  askUserQuestion,
   notificationPermissionPrompt,
   permissionRequest,
   preToolUseAgent,
@@ -45,6 +45,7 @@ import {
   expectOverlayVisibleForAgent,
   expectOverlayVisibleWithTexts,
   expectSingleAgentOverlay,
+  expectSubagentLabels,
   getOverlayByAgentId,
   readAgentOverlayIds,
 } from '../../../helpers/office';
@@ -441,12 +442,16 @@ test.describe('Hooks ON / lifecycle', () => {
     const panelFrame = await getPixelAgentsFrame(window);
 
     narrator.step('waiting for all three parallel Subtask sub-characters to appear');
+    // The lead's label names the latest subtask; each sub-agent shows its own
+    // label only while selected (expectSubagentLabels selects them in turn).
     await expectOverlayVisible(panelFrame, 'Subtask: Parallel task 3');
-    await expectOverlayVisible(panelFrame, 'Parallel task 1');
-    await expectOverlayVisible(panelFrame, 'Parallel task 2');
-    await expectOverlayVisible(panelFrame, 'Parallel task 3');
     await expectOverlayCount(panelFrame, 4, 10_000);
     expect(await readAgentOverlayIds(panelFrame)).toHaveLength(4);
+    await expectSubagentLabels(panelFrame, [
+      'Parallel task 1',
+      'Parallel task 2',
+      'Parallel task 3',
+    ]);
     narrator.check('parent + 3 subtasks on screen (count → 4)');
 
     narrator.step('after the batched tool_results + turn_duration, the subtasks should collapse');
@@ -1028,9 +1033,9 @@ test.describe('Hooks ON / lifecycle', () => {
   // verify playDoneSound() fires on agentStatus: 'waiting'.
   // The webview's notificationSound.ts records every invocation into
   // window.__pixelAgentsTestHooks.playedSounds (a test-only marker that runs BEFORE the
-  // soundEnabled gate). We trigger waiting state by sending an idle_prompt
-  // notification hook (the same hook path the spawn-paths test uses to surface "Might be waiting for
-  // input") and assert the sound was dispatched.
+  // soundEnabled gate). We trigger waiting state by having the agent ask a
+  // question (AskUserQuestion's PermissionRequest: Waiting for input) and
+  // assert the sound was dispatched.
   test('done sound chime fires on agentStatus waiting @area:cross-cutting', async ({
     pixelAgents,
   }) => {
@@ -1069,7 +1074,7 @@ test.describe('Hooks ON / lifecycle', () => {
     narrator.check('external agent active — "Running: npm test"');
 
     // Reset the marker AFTER active-state dispatch so we only capture sounds
-    // triggered by the idle_prompt under test.
+    // triggered by the question under test.
     await frame.evaluate(() => {
       const w = window as Window & {
         __pixelAgentsTestHooks?: { playedSounds?: unknown[] };
@@ -1077,8 +1082,8 @@ test.describe('Hooks ON / lifecycle', () => {
       if (w.__pixelAgentsTestHooks) w.__pixelAgentsTestHooks.playedSounds = [];
     });
 
-    narrator.step('sending an idle_prompt to flip the agent to waiting');
-    await sendHookEvent(serverConfig, idlePrompt(sessionId));
+    narrator.step('the agent asks a question, which flips it to waiting');
+    await sendHookEvent(serverConfig, askUserQuestion(sessionId));
     await expectOverlayVisible(frame, 'Waiting for input');
     narrator.check('overlay shows "Waiting for input"');
 
@@ -1240,7 +1245,7 @@ test.describe('Hooks ON / lifecycle', () => {
       },
     ];
 
-    // Scenario-driven with 3s per tool phase (Pablo's review call, same rationale
+    // Scenario-driven with 3s per tool phase (maintainer review call, same rationale
     // as the spawn-paths external test): each PostToolUse clears the prior tool,
     // the paired PreToolUse 150ms later swaps in the next one, and the 3s phase
     // keeps every label on screen long enough for the run video AND gives the
@@ -1572,7 +1577,7 @@ test.describe('Hooks ON / lifecycle', () => {
   // PixelAgentsViewProvider's webviewReady handler} would surface as "I
   // turned X off, restarted, X is back on."
   //
-  // Trigger: toggle Always Show Labels off, close+reopen the panel (forces a
+  // Trigger: toggle the Done label switch (Agent Labels) off, close+reopen the panel (forces a
   // fresh webviewReady), open the Settings modal, read the indicator state.
   // It must still be unchecked.
   test('settings toggles persist across a webview reload @area:cross-cutting', async ({
@@ -1584,15 +1589,18 @@ test.describe('Hooks ON / lifecycle', () => {
     // Read whatever the fixture default is, then flip it. The persistence
     // assertion is about the FLIPPED state surviving a reload, not about the
     // initial default value.
-    const initial = await getSettingChecked(frame, 'Always Show Labels');
-    const initialGhost = await getSettingChecked(frame, 'Display Headless as Ghosts');
-    narrator.step('flipping "Always Show Labels" + "Display Headless as Ghosts" in Settings');
+    const initial = await getSettingChecked(frame, 'agent-labels', 'Turn Is Done');
+    const initialGhost = await getSettingChecked(frame, 'general', 'Display Headless as Ghosts');
+    narrator.step('flipping the "Done" label switch + "Display Headless as Ghosts" in Settings');
     await setSettings(frame, {
-      alwaysShowLabels: !initial,
+      // The seeded baseline rests in every status: flip Done alone.
+      labelsAtRest: initial ? ['Active', 'Permission Request', 'Waiting for Input'] : true,
       ghostHeadlessAgents: !initialGhost,
     });
-    expect(await getSettingChecked(frame, 'Always Show Labels')).toBe(!initial);
-    expect(await getSettingChecked(frame, 'Display Headless as Ghosts')).toBe(!initialGhost);
+    expect(await getSettingChecked(frame, 'agent-labels', 'Turn Is Done')).toBe(!initial);
+    expect(await getSettingChecked(frame, 'general', 'Display Headless as Ghosts')).toBe(
+      !initialGhost,
+    );
     narrator.check('both toggles are now flipped');
 
     // Force a fresh webview by closing and reopening the panel (same
@@ -1604,8 +1612,10 @@ test.describe('Hooks ON / lifecycle', () => {
 
     // After settingsLoaded re-hydrates, the toggle must still be in the
     // flipped state — not back to the fixture default.
-    expect(await getSettingChecked(frame, 'Always Show Labels')).toBe(!initial);
-    expect(await getSettingChecked(frame, 'Display Headless as Ghosts')).toBe(!initialGhost);
+    expect(await getSettingChecked(frame, 'agent-labels', 'Turn Is Done')).toBe(!initial);
+    expect(await getSettingChecked(frame, 'general', 'Display Headless as Ghosts')).toBe(
+      !initialGhost,
+    );
     narrator.check('flipped state survives the reload — persisted through config.json');
   });
 
@@ -1638,11 +1648,10 @@ test.describe('Hooks ON / lifecycle', () => {
       initialLayout = fs.readFileSync(layoutPath, 'utf8');
     }
 
-    // Dismiss any first-run tooltips that overlay the top toolbar. The
-    // "Instant Detection Active" tooltip and the "Updated to vN" tooltip
-    // both intercept clicks on the Undo/Redo/Save row. We dismiss them via
-    // their close buttons (the X) before entering edit mode.
-    for (const tooltipText of ['Instant Detection Active', 'Updated to v']) {
+    // Dismiss the first-run "Updated to vN" tooltip, which can intercept
+    // clicks on the Undo/Redo/Save row, via its close button (the X) before
+    // entering edit mode.
+    for (const tooltipText of ['Updated to v']) {
       const tooltip = frame.locator('div', { hasText: tooltipText }).first();
       if (await tooltip.isVisible().catch(() => false)) {
         const closeBtn = tooltip.locator('button', { hasText: 'x' }).first();

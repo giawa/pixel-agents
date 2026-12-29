@@ -3,6 +3,8 @@ import * as os from 'os';
 import * as path from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { removeTempDir } from './helpers/removeTempDir.js';
+
 let tmpBase: string;
 
 vi.mock('os', async () => {
@@ -53,11 +55,7 @@ describe('Generic Agent API', () => {
     handler?.dispose();
     runtime?.dispose();
     server?.stop();
-    try {
-      fs.rmSync(tmpBase, { recursive: true, force: true });
-    } catch {
-      /* ignore */
-    }
+    removeTempDir(tmpBase);
   });
 
   it('generic endpoint requires auth', async () => {
@@ -113,7 +111,7 @@ describe('Generic Agent API', () => {
 
     expect(store.size).toBe(1);
     const agent = [...store.values()][0];
-    expect(agent.folderName).toBe('Agent One');
+    expect(agent.directoryName).toBe('Agent One');
     expect(agent.isExternal).toBe(true);
     expect(agent.hooksOnly).toBe(true);
   });

@@ -26,8 +26,8 @@ export const REQUIRED_PACKAGE_FILES = [
 ];
 
 export const REQUIRED_PACKAGE_PREFIXES = [
-  'dist/assets/characters/',
   'dist/assets/furniture/',
+  'dist/assets/wardrobe/',
   'dist/webview/assets/',
 ];
 

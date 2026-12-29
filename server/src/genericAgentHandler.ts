@@ -14,11 +14,10 @@
 
 import type { GenericAgentEvent } from '../../core/src/genericAgent.js';
 import type { AgentRuntime } from './agentRuntime.js';
+import { createAgentState } from './agentState.js';
 import type { AgentStateStore } from './agentStateStore.js';
-import { DEFAULT_MAX_CONTEXT_TOKENS } from './constants.js';
 import { assignPaletteIfNeeded } from './paletteAssigner.js';
 import { cancelPermissionTimer, cancelWaitingTimer } from './timerManager.js';
-import type { AgentState } from './types.js';
 
 const debug = process.env.PIXEL_AGENTS_DEBUG !== '0';
 
@@ -81,35 +80,19 @@ export class GenericAgentHandler {
     const internalId = this.store.nextAgentId.current++;
     this.agentIdMap.set(clientAgentId, internalId);
 
-    const agent: AgentState = {
+    const agent = createAgentState({
       id: internalId,
       sessionId: `generic-${clientAgentId}`,
-      terminalRef: undefined,
       isExternal: true,
       hooksOnly: true,
       hookDelivered: true,
       projectDir: event.cwd ?? '',
       jsonlFile: '',
-      fileOffset: 0,
-      lineBuffer: '',
-      activeToolIds: new Set(),
-      activeToolStatuses: new Map(),
-      activeToolNames: new Map(),
-      activeSubagentToolIds: new Map(),
-      activeSubagentToolNames: new Map(),
-      backgroundAgentToolIds: new Set(),
-      isWaiting: false,
-      permissionSent: false,
-      hadToolsInTurn: false,
       lastDataAt: Date.now(),
-      linesProcessed: 0,
-      seenUnknownRecordTypes: new Set(),
-      folderName: event.agentName,
-      contextTokens: 0,
-      maxContextTokens: DEFAULT_MAX_CONTEXT_TOKENS,
+      directoryName: event.agentName,
       palette: event.palette,
       hueShift: event.hueShift,
-    };
+    });
 
     assignPaletteIfNeeded(agent, this.store);
 
@@ -199,11 +182,7 @@ export class GenericAgentHandler {
       toolName: event.toolName,
     });
 
-    this.store.broadcast({
-      type: 'agentStatus',
-      id: internalId,
-      status: 'active',
-    });
+    this.store.setAgentStatus(internalId, { active: true });
   }
 
   /**
@@ -248,36 +227,17 @@ export class GenericAgentHandler {
     cancelWaitingTimer(internalId, this.runtime.waitingTimers);
     cancelPermissionTimer(internalId, this.runtime.permissionTimers);
 
-    // Clear foreground tools (preserve background agents)
-    for (const toolId of [...agent.activeToolIds]) {
-      if (agent.backgroundAgentToolIds.has(toolId)) continue;
-      agent.activeToolIds.delete(toolId);
-      agent.activeToolStatuses.delete(toolId);
-      agent.activeToolNames.delete(toolId);
-    }
+    // Generic agents have no background spawns: every tool ends with the turn.
+    agent.activeToolIds.clear();
+    agent.activeToolStatuses.clear();
+    agent.activeToolNames.clear();
     this.store.broadcast({ type: 'agentToolsClear', id: internalId });
 
-    // Re-send background agent tools
-    for (const toolId of agent.backgroundAgentToolIds) {
-      const status = agent.activeToolStatuses.get(toolId);
-      if (status) {
-        this.store.broadcast({
-          type: 'agentToolStart',
-          id: internalId,
-          toolId,
-          status,
-        });
-      }
-    }
-
-    agent.isWaiting = true;
     agent.permissionSent = false;
     agent.hadToolsInTurn = false;
 
-    this.store.broadcast({
-      type: 'agentStatus',
-      id: internalId,
-      status: 'waiting',
+    this.store.setAgentStatus(internalId, {
+      active: false,
       awaitingInput: event.awaitingInput === true,
     });
   }

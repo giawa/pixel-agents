@@ -2,6 +2,7 @@ import type { CSSProperties } from 'react';
 
 import { VisualColorPicker } from '../VisualColorPicker.js';
 import { Button } from './Button.js';
+import { PixelText } from './PixelText.js';
 import type { ColorValue } from './types.js';
 
 function ColorSlider({
@@ -30,7 +31,7 @@ function ColorSlider({
         className="pixel-range flex-1 min-w-0"
         style={{ '--range-fill': `${pct}%` } as CSSProperties}
       />
-      <span className="text-sm text-text w-44 text-right shrink-0 tabular-nums">{value}</span>
+      <PixelText text={String(value)} className="text-sm text-text w-44 justify-end shrink-0" />
     </div>
   );
 }
@@ -44,6 +45,13 @@ interface ColorPickerProps {
   showColorizeToggle?: boolean;
   /** When provided, renders a Reset button below the sliders that calls this handler. */
   onReset?: () => void;
+  /**
+   * When provided, renders a Copy button left of Reset — an eyedropper that
+   * takes another object's colour into these sliders.
+   */
+  onCopy?: () => void;
+  /** Highlights Copy while the eyedropper is armed and waiting for a click. */
+  copyActive?: boolean;
 }
 
 export function ColorPicker({
@@ -52,6 +60,8 @@ export function ColorPicker({
   colorize,
   showColorizeToggle,
   onReset,
+  onCopy,
+  copyActive,
 }: ColorPickerProps) {
   const handleChange = (key: keyof ColorValue, v: number) => {
     onChange({ ...value, [key]: v });
@@ -60,7 +70,7 @@ export function ColorPicker({
   const isColorize = colorize || !!value.colorize;
 
   return (
-    <div className="flex flex-col py-8 px-10 bg-bg-dark border-2 border-border rounded-none">
+    <div className="fade-stagger flex flex-col py-8 px-10 bg-bg-dark border-2 border-border rounded-none">
       <ColorSlider
         label="Hue"
         value={value.h}
@@ -92,7 +102,7 @@ export function ColorPicker({
 
       {/* Colorize row: a toggle, then (when on) the carpet-style swatch + hex
           control that opens a visual picker on click. */}
-      {(showColorizeToggle || onReset) && (
+      {(showColorizeToggle || onReset || onCopy) && (
         <div className="flex items-center gap-8 -mt-4">
           {showColorizeToggle && (
             <button
@@ -118,6 +128,17 @@ export function ColorPicker({
             </>
           ) : (
             <span className="flex-1" />
+          )}
+          {onCopy && (
+            <Button
+              variant={copyActive ? 'active' : 'default'}
+              size="sm"
+              onClick={onCopy}
+              title="Copy color from another item — click one in the office"
+              className="mt-6 mr-4"
+            >
+              Copy
+            </Button>
           )}
           {onReset && (
             <Button

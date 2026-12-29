@@ -209,6 +209,37 @@ export async function expectCharacterGhosted(
 }
 
 /**
+ * Assert which of the office's characters are drawn as ghosts, by agent id
+ * (in any order) — the same two canvas-only inputs as expectCharacterGhosted,
+ * for an office with more than one character.
+ */
+export async function expectGhostedAgents(frame: OverlaySurface, ids: number[]): Promise<void> {
+  await expect
+    .poll(
+      async () =>
+        await frame.evaluate(() => {
+          interface GhostHooks {
+            getCharacters?: () => Array<{ id: number; isHeadless?: boolean }>;
+            getGhostHeadlessAgents?: () => boolean;
+          }
+          const hooks = (window as { __pixelAgentsTestHooks?: GhostHooks }).__pixelAgentsTestHooks;
+          if (!(hooks?.getGhostHeadlessAgents?.() ?? false)) return [];
+          return (hooks?.getCharacters?.() ?? [])
+            .filter((ch) => ch.isHeadless === true)
+            .map((ch) => ch.id)
+            .sort((a, b) => a - b);
+        }),
+      { timeout: OVERLAY_TIMEOUT_MS },
+    )
+    .toEqual([...ids].sort((a, b) => a - b));
+  narrate.check(
+    ids.length === 0
+      ? 'no character is drawn as a ghost'
+      : `agents ${ids.join(', ')} drawn as ghosts`,
+  );
+}
+
+/**
  * Assert the named teammate character occupies the free seat closest to its
  * lead. Seats and characters render only on the canvas (no DOM), so this reads
  * through the test hooks — the same rationale as getCharacters/getPets.
@@ -261,6 +292,37 @@ export async function selectCharacter(frame: OverlaySurface, agentId: number): P
   await frame.evaluate((id) => {
     window.__pixelAgentsTestHooks?.selectAgent?.(id);
   }, agentId);
+}
+
+/**
+ * Expect one sub-agent per label, each wearing its own. A sub-agent's label
+ * shows only while it is hovered or selected (the lead's label already names
+ * the latest subtask; otherwise its overlay is an empty marker), so this
+ * selects each sub-agent (negative id) in turn and reads its label.
+ */
+export async function expectSubagentLabels(
+  frame: OverlaySurface,
+  labels: string[],
+  timeout = OVERLAY_TIMEOUT_MS,
+): Promise<void> {
+  await expect
+    .poll(
+      async () => {
+        const texts: string[] = [];
+        for (const id of (await readAgentOverlayIds(frame)).filter((id) => id < 0)) {
+          await selectCharacter(frame, id);
+          const overlay = getOverlayByAgentId(frame, id);
+          // ToolOverlay re-renders on the next frame; an empty marker stays empty.
+          await expect(overlay)
+            .toHaveText(/\S/, { timeout: 1_000 })
+            .catch(() => undefined);
+          texts.push((await overlay.textContent().catch(() => null)) ?? '');
+        }
+        return labels.map((label) => texts.filter((text) => text.includes(label)).length);
+      },
+      { timeout, message: `one sub-agent labelled each of: ${labels.join(', ')}` },
+    )
+    .toEqual(labels.map(() => 1));
 }
 
 export async function closeAgentFromOverlay(

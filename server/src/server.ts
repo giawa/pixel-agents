@@ -7,20 +7,24 @@ import * as path from 'path';
 import type { GenericAgentEvent } from '../../core/src/genericAgent.js';
 import type { AgentRuntime } from './agentRuntime.js';
 import type { AgentStateStore } from './agentStateStore.js';
-import type {
-  AssetCache,
-  ReloadAssetsSideEffect,
-  SetHooksEnabledSideEffect,
-} from './clientMessageHandler.js';
+import type { AssetCache, SetHooksEnabledSideEffect } from './clientMessageHandler.js';
 import {
+  OFFICE_MCP_PATH,
   SERVER_JSON_DIR,
   SERVER_JSON_NAME,
   SERVER_REGISTRY_PROTOCOL_VERSION,
   SERVERS_DIR,
 } from './constants.js';
+import type { ExternalAssets } from './externalAssets.js';
 import { createHttpServer } from './httpServer.js';
-import type { ServerConfig } from './serverConfig.js';
-import { isServerConfig, isServerTarget } from './serverConfig.js';
+import type { OfficeMcpFeature } from './mcp/composeOfficeMcp.js';
+import type { PcShellRegistry, PcShellView } from './pcShells.js';
+import { isProcessRunning } from './processAlive.js';
+import type { ServerConfig, StandaloneAccess } from './serverConfig.js';
+import { isServerConfig, isServerTarget, sameStandaloneAccess } from './serverConfig.js';
+import { loadOrCreateStandaloneToken } from './serverToken.js';
+import type { TerminalSessions } from './terminal/terminalSessions.js';
+import { isLoopbackHost, isWildcardHost, normalizeHostname } from './wsAuth.js';
 
 export type { ServerConfig } from './serverConfig.js';
 
@@ -79,22 +83,63 @@ export class PixelAgentsServer {
     staticDir?: string;
     assetCache?: AssetCache;
     onSetHooksEnabled?: SetHooksEnabledSideEffect;
-    onReloadAssets?: ReloadAssetsSideEffect;
+    /** The external assets an office adds, removes and reloads over /ws. */
+    externalAssets?: ExternalAssets;
+    ptyManager?: TerminalSessions;
+    /** The surface's PC shells as every office sees them (both surfaces). */
+    pcShells?: PcShellView;
+    /** The PC shells opened and closed over /ws (standalone, over `ptyManager`'s terminals). */
+    pcShellControl?: PcShellRegistry;
+    /** Package root holding dist/hooks/ (standalone; see HttpServerOptions). */
+    packageRoot?: string;
+    /** Extra privileged Host names (standalone; see wsAuth.privilegedHostnames). */
+    allowedHosts?: readonly string[];
+    /** Replace the persisted standalone token, revoking every URL that carried
+     *  the old one. Refused while another standalone server is running: it
+     *  would keep honouring the old token until it restarts. */
+    rotateToken?: boolean;
+    /** The Pixel Office MCP to serve at /mcp (see httpServer's option). Told
+     *  its endpoint once the port is known. When an existing server is reused
+     *  it is told it has none: that one serves its own agents, so this office
+     *  offers no MCP. */
+    officeMcp?: OfficeMcpFeature;
   }): Promise<ServerConfig> {
     const embedded = options?.embedded ?? true;
     const wantsSpa = !embedded;
+    const host = options?.host ?? '127.0.0.1';
+    const standalone: StandaloneAccess | undefined = embedded
+      ? undefined
+      : {
+          terminal: options?.ptyManager?.enabled ?? false,
+          host,
+          allowedHosts: normalizedAllowedHosts(options?.allowedHosts ?? []),
+        };
 
     // Capability-based reuse: an embedded (VS Code) caller only reuses another
     // embedded server (today's multi-window sharing); a standalone caller only
     // reuses another standalone -- never across the boundary, which is what
     // used to leave a standalone attached to VS Code's SPA-less embedded
-    // server (blank page). Prune dead entries first so a crashed server's
-    // stale file never blocks discovery of a live one.
+    // server (blank page). A standalone caller additionally requires the SAME
+    // access (terminal on/off, bind host, allowed hosts): reusing a server with
+    // a shell for a `--no-terminal` launch would make the opt-out a lie. Prune
+    // dead entries first so a crashed server's stale file never blocks
+    // discovery of a live one.
     const registry = this.readAndPruneRegistry();
-    const candidate = registry.find((e) => e.servesSpa === wantsSpa);
+    if (options?.rotateToken && !embedded) {
+      const running = registry.find((e) => e.servesSpa);
+      if (running) {
+        throw new Error(
+          `A standalone server is already running (PID ${running.pid}, port ${running.port}) and would keep accepting the old token. Stop it, then run --rotate-token again.`,
+        );
+      }
+    }
+    const candidate = registry.find(
+      (e) => e.servesSpa === wantsSpa && sameStandaloneAccess(e.standalone, standalone),
+    );
     if (candidate) {
       this.config = candidate;
       this.ownsServer = false;
+      options?.officeMcp?.setEndpoint(null);
       console.log(
         `[Pixel Agents] Reusing existing ${wantsSpa ? 'standalone' : 'embedded'} server on port ${candidate.port} (PID ${candidate.pid})`,
       );
@@ -102,12 +147,20 @@ export class PixelAgentsServer {
     }
 
     // Start our own server
-    const token = options?.token ?? crypto.randomUUID();
+    // Standalone keeps one token across restarts so the tokened URL the CLI
+    // prints stays valid; embedded hands its token to the webview in-process and
+    // gains nothing from persistence. An explicit --token wins over the
+    // persisted one.
+    const token =
+      options?.token ??
+      (embedded
+        ? crypto.randomUUID()
+        : loadOrCreateStandaloneToken({ rotate: options?.rotateToken ?? false }));
     const store = options?.store;
 
     const { app, port } = await createHttpServer({
       embedded,
-      host: options?.host,
+      host,
       port: options?.port,
       token,
       store: store!,
@@ -117,8 +170,15 @@ export class PixelAgentsServer {
       onHookEvent: (providerId, event) => this.callback?.(providerId, event),
       onGenericAgentEvent: (agentId, event) => this.genericAgentCallback?.(agentId, event),
       onSetHooksEnabled: options?.onSetHooksEnabled,
-      onReloadAssets: options?.onReloadAssets,
+      externalAssets: options?.externalAssets,
+      ptyManager: options?.ptyManager,
+      pcShells: options?.pcShells,
+      pcShellControl: options?.pcShellControl,
+      packageRoot: options?.packageRoot,
+      allowedHosts: standalone?.allowedHosts,
+      officeMcp: options?.officeMcp,
     });
+    options?.officeMcp?.setEndpoint(officeMcpEndpoint(host, port));
 
     this.app = app;
     this.config = {
@@ -128,6 +188,7 @@ export class PixelAgentsServer {
       startedAt: Date.now(),
       servesSpa: wantsSpa,
       protocol: SERVER_REGISTRY_PROTOCOL_VERSION,
+      ...(standalone ? { standalone } : {}),
       // Diagnostic-only: forward the debug-log path to the hook script via
       // server.json (env vars don't reach the spawned hook reliably).
       ...(process.env['PIXEL_AGENTS_DEBUG_LOG']
@@ -291,12 +352,19 @@ export class PixelAgentsServer {
   }
 }
 
-/** Check if a process is alive by sending signal 0 (no-op, just checks existence). */
-function isProcessRunning(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
+/** Where an agent on this machine reaches the /mcp route: the bind address
+ *  itself, or loopback when bound to loopback or a wildcard. */
+function officeMcpEndpoint(host: string, port: number): string {
+  const wildcard = host === '' || isWildcardHost(host);
+  const reach = wildcard || isLoopbackHost(host) ? '127.0.0.1' : host;
+  const hostPart = reach.includes(':') ? `[${reach}]` : reach;
+  return `http://${hostPart}:${port}${OFFICE_MCP_PATH}`;
+}
+
+/** Allowed hosts as compared and recorded: normalized, de-duplicated, sorted,
+ *  so `--allowed-host A --allowed-host b` and `--allowed-host B --allowed-host a`
+ *  describe the same server. */
+function normalizedAllowedHosts(hosts: readonly string[]): string[] {
+  const names = hosts.map((h) => normalizeHostname(h)).filter((h): h is string => h !== null);
+  return [...new Set(names)].sort();
 }

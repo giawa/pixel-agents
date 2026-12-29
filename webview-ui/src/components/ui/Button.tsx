@@ -1,4 +1,6 @@
-import type { ButtonHTMLAttributes } from 'react';
+import type { ButtonHTMLAttributes, Ref } from 'react';
+
+import { PixelIcon, type PixelIconName } from './PixelIcon.js';
 
 const base = 'border-2 rounded-none cursor-pointer';
 
@@ -25,13 +27,33 @@ type ButtonSize = keyof typeof sizes;
 interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
   variant?: ButtonVariant;
   size?: ButtonSize;
+  /** React 19 passes refs to function components as a prop. */
+  ref?: Ref<HTMLButtonElement>;
+  /** A pixel icon drawn left of the label, centred on it. */
+  icon?: PixelIconName;
+  /** The icon's CSS pixels per icon pixel (PixelIcon's `scale`). */
+  iconScale?: number;
 }
 
 export function Button({
   variant = 'default',
   size = 'lg',
   className = '',
+  icon,
+  iconScale,
+  children,
   ...props
 }: ButtonProps) {
-  return <button className={`${variants[variant]} ${sizes[size]} ${className}`} {...props} />;
+  return (
+    <button className={`${variants[variant]} ${sizes[size]} ${className}`} {...props}>
+      {icon ? (
+        <span className="inline-flex items-center gap-8 align-middle">
+          <PixelIcon name={icon} scale={iconScale} />
+          {children}
+        </span>
+      ) : (
+        children
+      )}
+    </button>
+  );
 }

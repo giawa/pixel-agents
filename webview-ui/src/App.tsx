@@ -1,36 +1,94 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 
 import { toMajorMinor } from './changelogData.js';
-import { CLIENT_SETTING_KEYS, setClientSetting } from './clientSettings.js';
+import { castStore } from './characters/castStore.js';
+import { replayPalette } from './characters/profiles.js';
+import { CharactersView } from './characters/ui/CharactersView.js';
+import { AgentCardBar } from './components/AgentCardBar.js';
+import { AgentEditUndoBar } from './components/AgentEditUndoBar.js';
 import { BottomToolbar } from './components/BottomToolbar.js';
+import type { Card } from './components/cardBar.js';
 import { ChangelogModal } from './components/ChangelogModal.js';
 import { ConnectionIndicator } from './components/ConnectionIndicator.js';
 import { DebugView } from './components/DebugView.js';
+import { DirectoryModal } from './components/DirectoryModal.js';
 import { EditActionBar } from './components/EditActionBar.js';
-import { IntroBubble } from './components/IntroBubble.js';
+import { IntroDialog } from './components/IntroDialog.js';
+import { LoadingScene } from './components/LoadingScene.js';
 import { MigrationNotice } from './components/MigrationNotice.js';
-import { SettingsModal } from './components/SettingsModal.js';
-import { Tooltip } from './components/Tooltip.js';
-import { Modal } from './components/ui/Modal.js';
+import { NewWorktreeModal } from './components/NewWorktreeModal.js';
+import { TerminalDrawer } from './components/TerminalDrawer.js';
+import { TerminalHideRibbon } from './components/TerminalHideRibbon.js';
 import { VersionIndicator } from './components/VersionIndicator.js';
-import { ZoomControls } from './components/ZoomControls.js';
+import {
+  CloseAgentQuestionDialog,
+  WorktreeDecisionDialog,
+} from './components/WorktreeDecisionDialog.js';
+import { WorktreeRejectedModal } from './components/WorktreeRejectedModal.js';
+import { MobileZoomLevel, ZoomControls } from './components/ZoomControls.js';
+import {
+  CARD_BAR_TOP_PX,
+  CONVERSATION_SIDEBAR_WIDTH_PX,
+  OFFICE_CANVAS_TEST_ID,
+  TERMINAL_SIDEBAR_WIDTH_PX,
+} from './constants.js';
+import type { ConversationSearchScope } from './conversations/ConversationList.js';
+import { ConversationSearch } from './conversations/ConversationSearch.js';
+import { ConversationSidebar } from './conversations/ConversationSidebar.js';
+import { useConversationSidebar } from './conversations/useConversationSidebar.js';
+import type { WorktreesListing } from './conversations/WorktreeList.js';
+import { useDirectoryEditor } from './hooks/useDirectoryEditor.js';
 import { useEditorActions } from './hooks/useEditorActions.js';
 import { useEditorKeyboard } from './hooks/useEditorKeyboard.js';
-import { useExtensionMessages } from './hooks/useExtensionMessages.js';
+import { type Directory, useExtensionMessages } from './hooks/useExtensionMessages.js';
 import { useIntroTour } from './hooks/useIntroTour.js';
+import { useIsMobile } from './hooks/useIsMobile.js';
+import { useKeyboardViewport } from './hooks/useKeyboardViewport.js';
+import { useLaunchActions } from './hooks/useLaunchActions.js';
+import { popClass, usePresence } from './hooks/usePresence.js';
+import { useTerminalDrawer } from './hooks/useTerminalDrawer.js';
+import { MessageDialogs } from './messages/MessageDialogs.js';
+import { MobileMenu, MobileMenuButton } from './mobile/MobileMenu.js';
+import { MobileShell } from './mobile/MobileShell.js';
+import { useMobileMenu } from './mobile/useMobileMenu.js';
+import { useMobileShell } from './mobile/useMobileShell.js';
+import { MusicPlayer } from './music/MusicPlayer.js';
+import { agentLabelsRest } from './office/agentLabelView.js';
+import { FurnitureLabel } from './office/components/FurnitureLabel.js';
 import { OfficeCanvas } from './office/components/OfficeCanvas.js';
 import { ToolOverlay } from './office/components/ToolOverlay.js';
 import { EditorState } from './office/editor/editorState.js';
 import { EditorToolbar } from './office/editor/EditorToolbar.js';
 import { OfficeState } from './office/engine/officeState.js';
-import { exportLayoutToFile } from './office/layout/exportLayout.js';
 import { isRotatable } from './office/layout/furnitureCatalog.js';
 import { migrateLayoutColors } from './office/layout/layoutSerializer.js';
+import { overlayProjection } from './office/projection.js';
 import { getPetCount } from './office/sprites/petSpriteData.js';
-import { EditTool, type OfficeLayout } from './office/types.js';
-import { isBrowserRuntime, isE2E } from './runtime.js';
+import { EditTool, type OfficeLayout, TILE_SIZE } from './office/types.js';
+import { useAgentLayoutEdits } from './officeMcp/useAgentLayoutEdits.js';
+import { useOfficeMcp } from './officeMcp/useOfficeMcp.js';
+import { PcDirectorySelector } from './pcShells/PcDirectorySelector.js';
+import { PcShellCloseDialog } from './pcShells/PcShellCloseDialog.js';
+import { PcShellRejectedModal } from './pcShells/PcShellRejectedModal.js';
+import { closePcShell } from './pcShells/pcShellStore.js';
+import { usePcShellPanels } from './pcShells/usePcShellPanels.js';
+import { isBrowserRuntime, isE2E, officeRunsTerminals } from './runtime.js';
+import { useHooksStatus } from './settings/hooksStatusStore.js';
+import { SettingsWindow } from './settings/SettingsWindow.js';
+import { useSettings } from './settings/useSettings.js';
 import { installTestHooks } from './testHooks.js';
 import { transport } from './transport/index.js';
+import { TutorialPanel } from './tutorial/TutorialPanel.js';
+import { useTutorial } from './tutorial/useTutorial.js';
+import { UsageBars } from './usage/UsageBars.js';
+import { useUsageBarsShown } from './usage/useUsageBarsShown.js';
+import { useUsageBridge } from './usage/useUsageBridge.js';
+import { useNewWorktree } from './worktrees/useNewWorktree.js';
+import {
+  clearAgentCloseQuestion,
+  dismissWorktreeRejection,
+  useWorktrees,
+} from './worktrees/worktreesStore.js';
 
 // Game state lives outside React — updated imperatively by message handlers
 const officeStateRef = { current: null as OfficeState | null };
@@ -41,9 +99,16 @@ const editorState = new EditorState();
 // unbounded logs in a real user's session.
 if (isE2E) installTestHooks(officeStateRef);
 
+/** The name of the character a palette wears, in the cast as it stands. */
+const characterNameOf = (palette: number): string | undefined =>
+  castStore.getState().profiles[palette]?.name || undefined;
+
 function getOfficeState(): OfficeState {
   if (!officeStateRef.current) {
-    officeStateRef.current = new OfficeState();
+    const os = new OfficeState();
+    // A Furniture label names the agent at a piece by its character's name too.
+    os.pieces.setCharacterName(characterNameOf);
+    officeStateRef.current = os;
   }
   return officeStateRef.current;
 }
@@ -66,39 +131,46 @@ function App() {
     () => editor.isEditMode && editor.isDirty,
     [editor.isEditMode, editor.isDirty],
   );
+  // While the editor holds unsaved changes, agents' layout edits wait (the server's lock).
+  const agentLayoutEdits = useAgentLayoutEdits(editor.isEditMode && editor.isDirty, getOfficeState);
 
   const {
     agents,
     selectedAgent,
     agentTools,
     agentStatuses,
+    agentSeenActivity,
     subagentTools,
     subagentCharacters,
     layoutReady,
     layoutWasReset,
     loadedAssets,
-    workspaceFolders,
-    agentFolderNames,
-    externalAssetDirectories,
+    directories,
+    directoryRejection,
+    directorySaved,
+    directorySuggestions,
+    agentDirectoryNames,
     lastSeenVersion,
+    discordInvite,
+    setDiscordInvite,
     extensionVersion,
-    watchAllSessions,
-    setWatchAllSessions,
-    alwaysShowLabels,
-    ghostHeadlessAgents,
-    setGhostHeadlessAgents,
-    hooksEnabled,
-    hooksInstalled,
-    hooksStatusSeq,
-    hooksInfoShown,
     consentRequest,
     dismissConsentRequest,
     areaMappings,
     setAreaMappings,
-    showAreas,
-    setShowAreas,
-    readOnly,
+    officeReadOnly,
+    terminalAvailable,
+    terminalUnavailableReason,
+    terminalAgentIds,
+    panes,
+    cards,
+    saveCardOrder,
   } = useExtensionMessages(getOfficeState, editor.setLastSavedLayout, isEditDirty);
+  // How agent labels are shown (Settings → Agents), for the labels over the
+  // office, and Show Areas (Settings → General), for the overlay.
+  const { agentLabel, showAreas } = useSettings();
+  const usage = useUsageBridge();
+  const showUsageBars = useUsageBarsShown(usage);
 
   // Show migration notice once layout reset is detected
   const [migrationNoticeDismissed, setMigrationNoticeDismissed] = useState(false);
@@ -106,55 +178,126 @@ function App() {
 
   const [isChangelogOpen, setIsChangelogOpen] = useState(false);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
-  const [isHooksInfoOpen, setIsHooksInfoOpen] = useState(false);
-  const [hooksTooltipDismissed, setHooksTooltipDismissed] = useState(false);
+  // The Layout editor's panel, kept on screen while it rolls shut.
+  const editorPanel = usePresence(editor.isEditMode);
+  const sidebar = useConversationSidebar(terminalAvailable, officeReadOnly);
+  const worktrees = useWorktrees();
+  const worktreesListing = useMemo<WorktreesListing>(
+    () => ({
+      byDirectory: worktrees.byDirectory,
+      cliName: worktrees.cliName,
+      error: worktrees.decisionError,
+    }),
+    [worktrees.byDirectory, worktrees.cliName, worktrees.decisionError],
+  );
+  const { hasSidebar } = sidebar;
+  // The phone menu (recent conversations + Settings).
+  const menu = useMobileMenu();
+  const [isCharactersOpen, setIsCharactersOpen] = useState(false);
+  const openCharacters = useCallback(() => {
+    setIsSettingsOpen(false);
+    setIsCharactersOpen(true);
+  }, []);
+  const closeCharacters = useCallback(() => setIsCharactersOpen(false), []);
   const [isDebugMode, setIsDebugMode] = useState(false);
-  const [alwaysShowOverlay, setAlwaysShowOverlay] = useState(false);
+
+  // Mobile shell (phones, touch tablets): office and terminal as sliding
+  // full-screen pages with the cards in a bottom bar. Desktop keeps the
+  // right-docked drawer.
+  const isMobile = useIsMobile();
+  // Software keyboard: whether it is up (the key bar shows), and the height
+  // to clamp the shell to so the terminal shrinks (and the PTY resizes)
+  // instead of hiding its input line under the keys (iOS only — Android
+  // resizes the layout viewport itself).
+  const keyboard = useKeyboardViewport(isMobile);
+  // The office's imperative character selection, mirrored into React so the
+  // card bars can restyle the focused agent's card on canvas taps.
+  const focusedAgentId = useSyncExternalStore(
+    useCallback((onChange: () => void) => getOfficeState().subscribeSelection(onChange), []),
+    () => getOfficeState().selectedAgentId,
+  );
+
+  // Standalone only: every input here stays false/empty under VS Code. Owns the
+  // active tab on both shells; the desktop-only bits (isOpen, width, resize)
+  // are simply unread on mobile, where the sliding track plays the drawer.
+  const terminalDrawer = useTerminalDrawer({
+    panes,
+    getOfficeState,
+    agentTools,
+    agentStatuses,
+    agentSeenActivity,
+    besidePx: hasSidebar && sidebar.open ? CONVERSATION_SIDEBAR_WIDTH_PX : 0,
+  });
+
+  const { launch: launchAgent, resume: resumeAndFocus } = useLaunchActions(
+    terminalDrawer.expectLaunch,
+  );
+  // A drawer row's worktree button asks for the new Worktree's name and base
+  // first (NewWorktreeModal); every other launch goes straight out.
+  const newWorktree = useNewWorktree(launchAgent);
+  const { open: askNewWorktree } = newWorktree;
+  const launchIntoDirectory = useCallback(
+    (directory: Directory, palette?: number, worktree?: boolean) => {
+      if (worktree) askNewWorktree(directory, palette);
+      else launchAgent(directory, palette);
+    },
+    [askNewWorktree, launchAgent],
+  );
+  const { paneIds } = terminalDrawer;
+  const mobileShell = useMobileShell({
+    getOfficeState,
+    paneIds,
+    drawer: terminalDrawer,
+    focusedAgentId,
+    launchAgent: launchIntoDirectory,
+  });
+
+  // A launched or resumed agent comes in focused: once its terminal opens (the
+  // pane and the active card already switch to it), select its character so
+  // the office follows it and its card is tinted, and on the phone slide over
+  // to it. Both are async — the server announces agentCreated, then
+  // terminalSessionOpened — so the character exists by the time the drawer
+  // reports the new pane. Only our own launches and resumes: the office is the
+  // app's main screen, so a reload that re-announces live sessions must land
+  // on the office.
+  const { lastLaunched } = terminalDrawer;
+  const { showTerminal: showMobileTerminal, openAgent: openMobileAgent } = mobileShell;
+  useEffect(() => {
+    if (!lastLaunched) return;
+    getOfficeState().selectAndFollow(lastLaunched.agentId);
+    if (isMobile) showMobileTerminal();
+    // Keyed on the launch alone: a later breakpoint change must not slide.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [lastLaunched]);
 
   const currentMajorMinor = toMajorMinor(extensionVersion);
 
   const handleWhatsNewDismiss = useCallback(() => {
-    if (readOnly) {
-      setClientSetting(CLIENT_SETTING_KEYS.LAST_SEEN_VERSION, currentMajorMinor);
-      return;
-    }
     transport.send({ type: 'setLastSeenVersion', version: currentMajorMinor });
-  }, [currentMajorMinor, readOnly]);
+  }, [currentMajorMinor]);
+
+  // A first run records the version it starts on, so only a later release is
+  // announced as an update (VersionIndicator shows nothing while none is seen).
+  useEffect(() => {
+    if (currentMajorMinor && lastSeenVersion === '' && !officeReadOnly)
+      transport.send({ type: 'setLastSeenVersion', version: currentMajorMinor });
+  }, [currentMajorMinor, lastSeenVersion, officeReadOnly]);
 
   const handleOpenChangelog = useCallback(() => {
     setIsChangelogOpen(true);
-    if (readOnly) {
-      setClientSetting(CLIENT_SETTING_KEYS.LAST_SEEN_VERSION, currentMajorMinor);
-      return;
-    }
     transport.send({ type: 'setLastSeenVersion', version: currentMajorMinor });
-  }, [currentMajorMinor, readOnly]);
+  }, [currentMajorMinor]);
 
-  // Sync alwaysShowOverlay from persisted settings
-  useEffect(() => {
-    setAlwaysShowOverlay(alwaysShowLabels);
-  }, [alwaysShowLabels]);
+  const directoryEditor = useDirectoryEditor({
+    directories,
+    directoryRejection,
+    directorySaved,
+    areaMappings,
+    setAreaMappings,
+    getOfficeState,
+  });
 
   const handleToggleDebugMode = useCallback(() => setIsDebugMode((prev) => !prev), []);
-  const handleToggleAlwaysShowOverlay = useCallback(() => {
-    setAlwaysShowOverlay((prev) => {
-      const newVal = !prev;
-      if (readOnly) {
-        setClientSetting(CLIENT_SETTING_KEYS.ALWAYS_SHOW_LABELS, newVal);
-      } else {
-        transport.send({ type: 'setAlwaysShowLabels', enabled: newVal });
-      }
-      return newVal;
-    });
-  }, [readOnly]);
-
-  // Toggle "Display headless as ghosts". setGhostHeadlessAgents also updates the
-  // renderer's module copy, so the office redraws on the next frame.
-  const handleToggleGhostHeadlessAgents = useCallback(() => {
-    const next = !ghostHeadlessAgents;
-    setGhostHeadlessAgents(next);
-    transport.send({ type: 'setGhostHeadlessAgents', enabled: next });
-  }, [ghostHeadlessAgents, setGhostHeadlessAgents]);
 
   const handleSelectAgent = useCallback((id: number) => {
     transport.send({ type: 'focusAgent', id });
@@ -162,24 +305,101 @@ function App() {
 
   // The Intro's wire-facing state machine — which asks survive being mooted,
   // when a hooksStatus is this tour's install verdict — lives in useIntroTour
-  // (pure reducer in introTourState.ts); the App only wires it to the bubble.
+  // (pure reducer in introTourState.ts); the App only wires it to the dialog.
   const {
     intro,
     installFailed,
     installPending,
     onChoice: handleConsentChoice,
     onClose: handleIntroClose,
-  } = useIntroTour({ consentRequest, hooksInstalled, hooksStatusSeq, dismissConsentRequest });
+  } = useIntroTour({ consentRequest, dismissConsentRequest });
+  // An office still on its Intro is new here whatever version it last opened
+  // on: nothing is announced to it as an update, and the version it meets the
+  // Intro on is recorded as seen, so the notice doesn't follow the Intro either.
+  const introUnfinished = intro !== null || consentRequest !== null;
+  useEffect(() => {
+    if (
+      introUnfinished &&
+      currentMajorMinor &&
+      lastSeenVersion !== '' &&
+      lastSeenVersion !== currentMajorMinor &&
+      !officeReadOnly
+    )
+      transport.send({ type: 'setLastSeenVersion', version: currentMajorMinor });
+  }, [introUnfinished, currentMajorMinor, lastSeenVersion, officeReadOnly]);
+  // The Intro's Pixel Office MCP step (after the hooks one, or alone for an
+  // office that finished the Intro before it existed) and its Settings rows.
+  const officeMcp = useOfficeMcp();
+  const dismissOfficeMcpAsk = officeMcp.dismiss;
+  // The tutorial: offered at the Intro's end, started again from Settings,
+  // its checklist while a run is under way.
+  const tutorial = useTutorial();
+  // The Intro that is up was asked for (Settings → Replay the Intro): it can
+  // be closed at any time and its greeter is one of the cast at random. The
+  // first run's cannot, and is always the greeter's own character.
+  const [introReplayed, setIntroReplayed] = useState(false);
+  // What was on as the Intro's asks arrived (first run, Settings → Replay the
+  // Intro): the choices' boxes start there.
+  const [introStartChoices, setIntroStartChoices] = useState<{
+    usage: boolean;
+    hooks: boolean;
+    mcp: boolean;
+  } | null>(null);
+  const { expectLaunch } = terminalDrawer;
+  const { start: startTutorial } = tutorial;
+  const tutorialSteps = useMemo(
+    () => ({
+      status: tutorial.status,
+      rejected: tutorial.rejected,
+      onStart: (palette: number) => {
+        // The greeter walks to a desk and sits; then the Guide's session starts in
+        // that seat, and its terminal opens focused once it joins, like a + launch.
+        getOfficeState().handoff.begin((seatId) => {
+          expectLaunch();
+          startTutorial(palette, seatId);
+        });
+      },
+    }),
+    [tutorial.status, tutorial.rejected, expectLaunch, startTutorial],
+  );
+  // Every way the tour ends closes every ask it may hold.
+  const handleTourClose = useCallback(() => {
+    handleIntroClose();
+    dismissOfficeMcpAsk();
+    setIntroReplayed(false);
+    setIntroStartChoices(null);
+  }, [handleIntroClose, dismissOfficeMcpAsk]);
 
-  // The Settings surface renders one provider today; its checkbox binds to
-  // the Claude row of the per-provider install-state map.
-  const claudeHooksInstalled = hooksInstalled['claude'] === true;
+  // One provider today: the Intro's hooks box starts from the Claude row of
+  // the per-provider install state (settings/hooksStatusStore.ts).
+  const claudeHooksInstalled = useHooksStatus().installed['claude'] === true;
+  // Every Intro's choices start from what is on as it opens (a replay's: the
+  // machine's settings), so its Continue never turns off what was on without
+  // being unticked; live updates also start ticked wherever hooks are asked
+  // about outside a replay. Set as its ask arrives, before the dialog mounts
+  // (it reads them once).
+  if (introStartChoices === null && (consentRequest !== null || officeMcp.ask !== null)) {
+    setIntroStartChoices({
+      usage: usage.status?.installed === true,
+      hooks: claudeHooksInstalled || (consentRequest !== null && !introReplayed),
+      mcp: officeMcp.status?.consent === 'granted',
+    });
+  }
+  // The Intro is up: what could take the user out of it mid-way is hidden or
+  // inert (the bottom toolbar, the PCs' panels; the canvas locks its own pieces
+  // while the greeter stands).
+  const introShowing = !!(intro || (officeMcp.ask && !consentRequest));
+  // A replayed tour that leaves without its close (its ask mooted under it)
+  // takes its "replayed" with it, so a later tour is not taken for one.
+  useEffect(() => {
+    if (!introShowing) setIntroReplayed(false);
+  }, [introShowing]);
 
-  // Mutate folder→Area mappings locally + send to server. Updates OfficeState in
+  // Mutate Directory→Area mappings locally + send to server. Updates OfficeState in
   // the same tick so a follow-up agentCreated picks up the new mapping.
   const handleAreaMappingChange = useCallback(
-    (folderName: string, areaLabel: string, action: 'add' | 'remove') => {
-      const current = areaMappings[folderName] ?? [];
+    (directoryName: string, areaLabel: string, action: 'add' | 'remove') => {
+      const current = areaMappings[directoryName] ?? [];
       let nextLabels: string[];
       if (action === 'add') {
         if (current.includes(areaLabel)) return;
@@ -189,9 +409,9 @@ function App() {
       }
       const next = { ...areaMappings };
       if (nextLabels.length === 0) {
-        delete next[folderName];
+        delete next[directoryName];
       } else {
-        next[folderName] = nextLabels;
+        next[directoryName] = nextLabels;
       }
       setAreaMappings(next);
       getOfficeState().setAreaMappings(next);
@@ -199,18 +419,6 @@ function App() {
     },
     [areaMappings, setAreaMappings],
   );
-
-  // Toggle global Show Areas — persisted via localStorage for remote clients,
-  // or server for localhost clients.
-  const onToggleShowAreas = useCallback(() => {
-    const next = !showAreas;
-    setShowAreas(next);
-    if (readOnly) {
-      setClientSetting(CLIENT_SETTING_KEYS.SHOW_AREAS, next);
-    } else {
-      transport.send({ type: 'setShowAreas', enabled: next });
-    }
-  }, [showAreas, setShowAreas, readOnly]);
 
   // When AREA_PAINT is active in the editor, force the overlay on even if the
   // user has toggled Show Areas off globally — they need to see what they're
@@ -221,21 +429,48 @@ function App() {
 
   // e2e: register the component-scoped editor-action drivers + the effective
   // show-areas gate on the test-hooks namespace (module-load installTestHooks
-  // can't reach these React callbacks). Bypasses only canvas pixel→tile
-  // geometry — the handlers still own undo/dirty/rebuild. Guarded on isE2E.
+  // can't reach these React callbacks). The action drivers bypass canvas
+  // pixel→tile geometry — the handlers still own undo/dirty/rebuild; for specs
+  // that drive the real canvas gesture instead, getTileCenter projects a tile
+  // to canvas CSS pixels with the renderer's own zoom + pan. Guarded on isE2E.
   useEffect(() => {
     if (!isE2E || typeof window === 'undefined') return;
     const hooks = (window.__pixelAgentsTestHooks ??= {});
     hooks.editorTileAction = (col, row) => editor.handleEditorTileAction(col, row);
     hooks.editorEraseAction = (col, row) => editor.handleEditorEraseAction(col, row);
+    hooks.editorDrop = (uid, col, row, duplicate = false) =>
+      editor.handleDrop(uid, col, row, { duplicate });
+    hooks.getTileCenter = (col, row) => {
+      const canvas = document.querySelector(`[data-testid="${OFFICE_CANVAS_TEST_ID}"]`);
+      if (!canvas) return null;
+      const projection = overlayProjection(
+        getOfficeState().getLayout(),
+        canvas.getBoundingClientRect(),
+        editor.zoom,
+        editor.panRef.current,
+        window.devicePixelRatio || 1,
+      );
+      return {
+        x: projection.toScreenX((col + 0.5) * TILE_SIZE),
+        y: projection.toScreenY((row + 0.5) * TILE_SIZE),
+      };
+    };
     hooks.getShowAreas = () => effectiveShowAreas;
-  }, [editor.handleEditorTileAction, editor.handleEditorEraseAction, effectiveShowAreas]);
+  }, [
+    editor.handleEditorTileAction,
+    editor.handleEditorEraseAction,
+    editor.handleDrop,
+    editor.zoom,
+    editor.panRef,
+    effectiveShowAreas,
+  ]);
 
   const containerRef = useRef<HTMLDivElement>(null);
 
   const [editorTickForKeyboard, setEditorTickForKeyboard] = useState(0);
   useEditorKeyboard(
-    editor.isEditMode,
+    // the Characters view has its own undo and shortcuts
+    editor.isEditMode && !isCharactersOpen,
     editorState,
     editor.handleDeleteSelected,
     editor.handleRotateSelected,
@@ -246,41 +481,126 @@ function App() {
     editor.handleToggleEditMode,
   );
 
+  // A card's ×: an agent's, or a PC shell's (which asks first when a command
+  // still runs in it: PcShellCloseDialog).
   const handleCloseAgent = useCallback((id: number) => {
     transport.send({ type: 'closeAgent', id });
   }, []);
+  const handleCloseCard = useCallback(
+    (card: Card) => {
+      if (card.kind === 'pcShell') closePcShell(card.id);
+      else handleCloseAgent(card.id);
+    },
+    [handleCloseAgent],
+  );
 
-  const handleClick = useCallback((agentId: number) => {
-    // If clicked agent is a sub-agent, focus the parent's terminal instead
-    const os = getOfficeState();
-    const meta = os.subagentMeta.get(agentId);
-    const focusId = meta ? meta.parentAgentId : agentId;
-    transport.send({ type: 'focusAgent', id: focusId });
-  }, []);
+  const { reveal: revealTerminal } = terminalDrawer;
+  const handleClick = useCallback(
+    (agentId: number) => {
+      // If clicked agent is a sub-agent, focus the parent's terminal instead
+      const os = getOfficeState();
+      const focusId = os.terminalOwnerOf(agentId);
+      transport.send({ type: 'focusAgent', id: focusId });
+      // Standalone: focusAgent is a no-op server-side (there's no editor to
+      // raise a panel in), so focus is resolved here — reveal the agent's tab
+      // (desktop drawer) and slide to the terminal page (mobile). A Teammate
+      // without a terminal of its own runs in its Lead's, so it reveals that
+      // one (VS Code resolves the same way server-side).
+      const leadId = os.characters.get(focusId)?.leadAgentId;
+      const terminalId =
+        leadId !== undefined && !terminalAgentIds.includes(focusId) ? leadId : focusId;
+      if (terminalAgentIds.includes(terminalId)) {
+        revealTerminal(terminalId);
+        if (isMobile) showMobileTerminal();
+      }
+    },
+    [terminalAgentIds, isMobile, revealTerminal, showMobileTerminal],
+  );
+
+  // Desktop card click. A card with a terminal pane is its tab: show that
+  // pane and select + follow the character. Without one (VS Code, or a
+  // watch-only standalone session) ask the host to raise the agent's own
+  // terminal — VS Code shows the editor terminal, standalone has nothing to
+  // show — and select its character so the office follows the click.
+  const { select: selectTerminal } = terminalDrawer;
+  const handleCardSelect = useCallback(
+    (card: Card) => {
+      if (card.kind === 'pcShell') {
+        // Its pane (standalone); else VS Code shows its integrated terminal,
+        // and a browser office without one (read-only) has nothing to raise.
+        if (paneIds.includes(card.id)) revealTerminal(card.id);
+        else if (!isBrowserRuntime) transport.send({ type: 'focusAgent', id: card.id });
+        return;
+      }
+      const agentId = card.id;
+      if (paneIds.includes(agentId)) {
+        selectTerminal(agentId);
+        return;
+      }
+      transport.send({ type: 'focusAgent', id: agentId });
+      getOfficeState().selectAndFollow(agentId);
+    },
+    [paneIds, selectTerminal, revealTerminal],
+  );
+
+  // A running conversation pressed in the desktop sidebar: its agent, as its
+  // card would show it (its terminal pane, or focus without one). The phone's
+  // menu takes mobileShell.openAgent.
+  // The conversation search: open (and where it looks) or null.
+  const [conversationSearch, setConversationSearch] = useState<ConversationSearchScope | null>(
+    null,
+  );
+
+  const openAgentFromSidebar = useCallback(
+    (agentId: number) => {
+      getOfficeState().selectAndFollow(agentId);
+      handleCardSelect({ kind: 'agent', id: agentId });
+    },
+    [handleCardSelect],
+  );
+
+  // Interactive furniture: what a click on a piece opens, and this office's
+  // own PC shell shown once it opens (pcShells/usePcShellPanels.ts).
+  const { show: showPaneOnDesktop } = terminalDrawer;
+  const { openPane: openMobilePane } = mobileShell;
+  const pcShellPanels = usePcShellPanels({
+    terminalAvailable,
+    isBrowser: isBrowserRuntime,
+    officeReadOnly,
+    openAgent: isMobile ? openMobileAgent : openAgentFromSidebar,
+    showPane: isMobile ? openMobilePane : showPaneOnDesktop,
+  });
+  const { canOpenPanels, directoryChoice } = pcShellPanels;
 
   const officeState = getOfficeState();
 
-  // Merged set of folders the Areas dropdown can map: real workspace folders plus
-  // every distinct folder an agent has run in this session (deduped by name; name
+  // Merged set of Directories the Areas dropdown can map: host-contributed ones plus
+  // every distinct Directory an agent has run in this session (deduped by name; name
   // is the areaMappings key / seat-bias identity, path is only the React list key).
-  const areaFolders = useMemo(() => {
+  const areaDirectories = useMemo(() => {
     const byName = new Map<string, { name: string; path: string }>();
-    for (const f of workspaceFolders) byName.set(f.name, f);
-    for (const name of agentFolderNames) {
+    for (const f of directories) byName.set(f.name, f);
+    for (const name of agentDirectoryNames) {
       if (!byName.has(name)) byName.set(name, { name, path: name });
     }
     return [...byName.values()];
-  }, [workspaceFolders, agentFolderNames]);
+  }, [directories, agentDirectoryNames]);
+
+  // The Areas the office defines, offered as a multi-select in the Directory
+  // modal. Read straight off the layout (imperative state) on each render, so a
+  // layout that loaded — or an Area just added in the editor — is in the list
+  // the next time the modal opens.
+  const areaLabels = (officeState.getLayout().areas ?? []).map((area) => area.label);
 
   // Areas authoring is available when the layout already defines areas, or when
-  // there is at least one mappable folder. Decouples the Areas UI from VS Code
+  // there is at least one mappable Directory. Decouples the Areas UI from VS Code
   // multi-root workspaces (fixes single-root VS Code AND standalone, where
-  // workspaceFolders is always empty).
-  const areasAvailable = (officeState.getLayout().areas?.length ?? 0) > 0 || areaFolders.length > 0;
+  // directories is always empty).
+  const areasAvailable =
+    (officeState.getLayout().areas?.length ?? 0) > 0 || areaDirectories.length > 0;
 
-  const handleExportLayout = useCallback(() => {
-    exportLayoutToFile(getOfficeState().getLayout());
-  }, []);
+  // Export Layout writes the layout on screen, unsaved changes included.
+  const getLayoutOnScreen = useCallback(() => getOfficeState().getLayout(), []);
 
   const handleImportLayout = useCallback(
     (file: File) => {
@@ -338,7 +658,7 @@ function App() {
       }
       if (
         editorState.activeTool === EditTool.FURNITURE_PLACE &&
-        isRotatable(editorState.selectedFurnitureType)
+        isRotatable(editorState.placingType)
       ) {
         return true;
       }
@@ -346,11 +666,18 @@ function App() {
     })();
 
   if (!layoutReady) {
-    return <div className="w-full h-full flex items-center justify-center ">Loading...</div>;
+    return <LoadingScene />;
   }
 
-  return (
-    <div ref={containerRef} className="w-full h-full relative overflow-hidden">
+  // The office region is shared by both shells: desktop mounts it as the
+  // flexing left half of the split view (the terminal panel docks beside it);
+  // mobile mounts it as the first page of the sliding track. containerRef
+  // (ToolOverlay geometry) rides along either way.
+  const officeRegion = (
+    <div
+      ref={containerRef}
+      className={`relative h-full overflow-hidden ${isMobile ? 'w-full' : 'flex-1 min-w-0'}`}
+    >
       <OfficeCanvas
         officeState={officeState}
         onClick={handleClick}
@@ -361,19 +688,55 @@ function App() {
         onEditorSelectionChange={editor.handleEditorSelectionChange}
         onDeleteSelected={editor.handleDeleteSelected}
         onRotateSelected={editor.handleRotateSelected}
-        onDragMove={editor.handleDragMove}
+        onDrop={editor.handleDrop}
         editorTick={editor.editorTick}
         zoom={editor.zoom}
         onZoomChange={editor.handleZoomChange}
         panRef={editor.panRef}
         showAreas={effectiveShowAreas}
         activeAreaLabel={activeAreaLabel}
-        readOnly={readOnly}
+        tapSelectsFirst={isMobile}
+        readOnly={!canOpenPanels}
+        onPieceClick={pcShellPanels.onPieceClick}
       />
 
       {!isDebugMode ? (
         <>
-          <ZoomControls zoom={editor.zoom} onZoomChange={editor.handleZoomChange} />
+          {/* Mobile: pinch replaces the zoom buttons, and the toolbar's
+                jobs move to the card bar (+) and the floating Settings button. */}
+          {isMobile ? (
+            <MobileZoomLevel zoom={editor.zoom} />
+          ) : (
+            <ZoomControls
+              zoom={editor.zoom}
+              onZoomChange={editor.handleZoomChange}
+              sidebar={hasSidebar ? { open: sidebar.open, onToggle: sidebar.toggle } : undefined}
+            />
+          )}
+
+          {/* The provider's plan usage, top-left (Settings → Usage Bars). */}
+          {usage.status?.installed && showUsageBars && (
+            <UsageBars
+              limits={usage.limits}
+              providerName={usage.status.providerName}
+              mobile={isMobile}
+            />
+          )}
+
+          {/* Agents' Messages to each other, at the office's foot (the Intro's box). */}
+          <MessageDialogs hidden={introShowing} />
+
+          {/* The tutorial's quest log, top-right (clear of the desktop card
+              bar, which overlaps the office's right edge), while a run is under way. */}
+          {tutorial.status?.run && !officeReadOnly && (
+            <TutorialPanel
+              run={tutorial.status.run}
+              onSkip={tutorial.skip}
+              onQuit={tutorial.quit}
+              rightInset={isMobile || isDebugMode ? 0 : TERMINAL_SIDEBAR_WIDTH_PX}
+              top={CARD_BAR_TOP_PX}
+            />
+          )}
 
           {/* Vignette overlay */}
           <div
@@ -384,6 +747,7 @@ function App() {
           {editor.isEditMode && editor.isDirty && (
             <EditActionBar editor={editor} editorState={editorState} />
           )}
+          {editor.isEditMode && !editor.isDirty && <AgentEditUndoBar edits={agentLayoutEdits} />}
 
           {showRotateHint && (
             <div
@@ -394,7 +758,7 @@ function App() {
             </div>
           )}
 
-          {editor.isEditMode &&
+          {editorPanel.mounted &&
             (() => {
               const selUid = editorState.selectedFurnitureUid;
               const selColor = selUid
@@ -402,14 +766,16 @@ function App() {
                 : null;
               return (
                 <EditorToolbar
+                  className={popClass(editorPanel.closing)}
                   activeTool={editorState.activeTool}
                   selectedTileType={editorState.selectedTileType}
-                  selectedFurnitureType={editorState.selectedFurnitureType}
+                  selectedFurnitureType={editorState.placingType}
                   selectedFurnitureUid={selUid}
                   selectedFurnitureColor={selColor}
                   floorColor={editorState.floorColor}
                   wallColor={editorState.wallColor}
                   selectedWallSet={editorState.selectedWallSet}
+                  pickedSectionTiles={editorState.section?.tiles.length ?? 0}
                   onToolChange={editor.handleToolChange}
                   onTileTypeChange={editor.handleTileTypeChange}
                   onFloorColorChange={editor.handleFloorColorChange}
@@ -418,6 +784,7 @@ function App() {
                   onSelectedFurnitureColorChange={editor.handleSelectedFurnitureColorChange}
                   pickedFurnitureColor={editorState.pickedFurnitureColor}
                   onPickedFurnitureColorChange={editor.handlePickedFurnitureColorChange}
+                  onColorPickToggle={editor.handleColorPickToggle}
                   onFurnitureTypeChange={editor.handleFurnitureTypeChange}
                   loadedAssets={loadedAssets}
                   activePetTypes={officeState.getActivePetTypes()}
@@ -431,7 +798,7 @@ function App() {
                   onCarpetAccentColorChange={editor.handleCarpetAccentColorChange}
                   areas={officeState.getLayout().areas ?? []}
                   selectedAreaLabel={editor.selectedAreaLabel}
-                  workspaceFolders={areaFolders}
+                  directories={areaDirectories}
                   areasAvailable={areasAvailable}
                   areaMappings={areaMappings}
                   onSelectArea={editor.handleSelectArea}
@@ -440,22 +807,55 @@ function App() {
                   onRenameArea={editor.handleRenameArea}
                   onAreaColorChange={editor.handleAreaColorChange}
                   onAreaMappingChange={handleAreaMappingChange}
+                  getLayout={getLayoutOnScreen}
+                  onImportLayout={handleImportLayout}
                 />
               );
             })()}
 
-          <ToolOverlay
-            officeState={officeState}
-            agents={agents}
-            agentTools={agentTools}
-            subagentTools={subagentTools}
-            subagentCharacters={subagentCharacters}
-            containerRef={containerRef}
-            zoom={editor.zoom}
-            panRef={editor.panRef}
-            onCloseAgent={handleCloseAgent}
-            alwaysShowOverlay={alwaysShowOverlay}
-          />
+          {/* The office's own layer: the characters' labels and bubbles stack
+              among themselves (OVERLAY_*_Z_INDEX) inside this box, which sits
+              at z 0 — so every piece of UI over the office (zoom buttons,
+              toolbar, cards, editor panels) always draws above them. */}
+          <div className="absolute inset-0 z-0 pointer-events-none">
+            <ToolOverlay
+              officeState={officeState}
+              agents={agents}
+              agentTools={agentTools}
+              subagentTools={subagentTools}
+              subagentCharacters={subagentCharacters}
+              containerRef={containerRef}
+              zoom={editor.zoom}
+              panRef={editor.panRef}
+              onCloseAgent={handleCloseAgent}
+              agentLabel={agentLabel}
+              editing={editor.isEditMode}
+              characterNameOf={characterNameOf}
+            />
+            <FurnitureLabel
+              officeState={officeState}
+              containerRef={containerRef}
+              zoom={editor.zoom}
+              panRef={editor.panRef}
+              readOnly={!canOpenPanels || introShowing}
+              // The Directory selector stands where the label would.
+              hidden={directoryChoice !== null}
+              // Shown at rest where agents' labels are (in any status).
+              alwaysShow={agentLabelsRest(agentLabel) && !editor.isEditMode}
+              onCloseShell={canOpenPanels ? closePcShell : undefined}
+            />
+            {directoryChoice && canOpenPanels && !editor.isEditMode && (
+              <PcDirectorySelector
+                choice={directoryChoice}
+                officeState={officeState}
+                containerRef={containerRef}
+                zoom={editor.zoom}
+                panRef={editor.panRef}
+                onChoose={pcShellPanels.chooseDirectory}
+                onClose={pcShellPanels.closeDirectoryChoice}
+              />
+            )}
+          </div>
         </>
       ) : (
         <DebugView
@@ -469,93 +869,216 @@ function App() {
         />
       )}
 
-      {/* Hooks first-run tooltip. Gated on hooksInstalled (the hooksStatus
-          message), NOT the hooksEnabled preference: hooksEnabled defaults true
-          while first-run consent is still pending, and announcing "Instant
-          Detection Active" before anything is installed would be a lie. */}
-      {hooksEnabled && claudeHooksInstalled && !hooksInfoShown && !hooksTooltipDismissed && (
-        <Tooltip
-          title="Instant Detection Active"
-          position="top-right"
-          onDismiss={() => {
-            setHooksTooltipDismissed(true);
-            if (readOnly) {
-              setClientSetting(CLIENT_SETTING_KEYS.HOOKS_INFO_SHOWN, true);
-            } else {
-              transport.send({ type: 'setHooksInfoShown' });
-            }
-          }}
-        >
-          <span className="text-sm text-text leading-none">
-            Your agents now respond in real-time.{' '}
-            <span
-              className="text-accent cursor-pointer underline"
-              onClick={() => {
-                setIsHooksInfoOpen(true);
-                setHooksTooltipDismissed(true);
-                if (readOnly) {
-                  setClientSetting(CLIENT_SETTING_KEYS.HOOKS_INFO_SHOWN, true);
-                } else {
-                  transport.send({ type: 'setHooksInfoShown' });
-                }
-              }}
-            >
-              View more
-            </span>
-          </span>
-        </Tooltip>
+      {officeReadOnly && (
+        <div className="absolute mobile-safe-top left-1/2 -translate-x-1/2 z-10 text-sm text-text-muted pointer-events-none select-none whitespace-nowrap">
+          View only
+        </div>
       )}
 
-      {/* Hooks info modal */}
-      <Modal
-        isOpen={isHooksInfoOpen}
-        onClose={() => setIsHooksInfoOpen(false)}
-        title="Instant Detection is ON"
-        zIndex={52}
-      >
-        <div className="text-base text-text px-10" style={{ lineHeight: 1.4 }}>
-          <p className="mb-8">Your Pixel Agents office now reacts in real-time:</p>
-          <ul className="mb-8 pl-18 list-disc m-0">
-            <li className="text-sm mb-2">Permission prompts appear instantly</li>
-            <li className="text-sm mb-2">Turn completions detected the moment they happen</li>
-            <li className="text-sm mb-2">Sound notifications play immediately</li>
-          </ul>
-          <p className="mb-12 text-text-muted">
-            This works through Claude Code Hooks, small event listeners that notify Pixel Agents
-            whenever something happens in your Claude sessions.
-          </p>
-          <div className="text-center">
-            <button
-              onClick={() => setIsHooksInfoOpen(false)}
-              className="py-4 px-20 text-lg bg-accent text-white border-2 border-accent rounded-none cursor-pointer shadow-pixel"
-            >
-              Got it
-            </button>
-          </div>
-          <p className="mt-8 text-xs text-text-muted text-center">
-            To disable, go to Settings {'>'} Instant Detection
-          </p>
-        </div>
-      </Modal>
+      {/* A read-only office gets no toolbar: launching, layout editing and every
+          setting would be refused by the server anyway. */}
+      {!isMobile && !officeReadOnly && !introShowing && (
+        <BottomToolbar
+          isEditMode={editor.isEditMode}
+          onToggleEditMode={editor.handleToggleEditMode}
+          isSettingsOpen={isSettingsOpen}
+          onToggleSettings={() => setIsSettingsOpen((v) => !v)}
+          // Where there is a conversation sidebar, Settings lives only at its
+          // foot (shut, it is one click away), never also in the toolbar.
+          showSettings={!hasSidebar}
+          isCharactersOpen={isCharactersOpen}
+          onOpenCharacters={openCharacters}
+          directories={directories}
+          onAddDirectory={directoryEditor.add}
+          onEditDirectory={directoryEditor.edit}
+          terminalAvailable={terminalAvailable}
+          terminalUnavailableReason={terminalUnavailableReason}
+          onLaunch={launchIntoDirectory}
+        />
+      )}
 
-      <BottomToolbar
-        isEditMode={editor.isEditMode}
-        onOpenClaude={editor.handleOpenClaude}
-        onToggleEditMode={editor.handleToggleEditMode}
-        isSettingsOpen={isSettingsOpen}
-        onToggleSettings={() => setIsSettingsOpen((v) => !v)}
-        workspaceFolders={workspaceFolders}
-        readOnly={readOnly}
-      />
+      {/* Mobile: the menu button floats top-left; the menu holds the recent
+            conversations and Settings (the layout editor stays desktop-only —
+            its tools are drag/hover-driven). The roster opens from the arrow
+            on the + card (MobileAgentBar). */}
+      {isMobile && !isDebugMode && !officeReadOnly && (
+        <MobileMenuButton active={menu.open} onClick={menu.show} />
+      )}
+
+      {/* The office radio: bottom-right, centred on a phone (the version label sits above it). */}
+      {!isDebugMode && <MusicPlayer mobile={isMobile} />}
 
       <VersionIndicator
         currentVersion={extensionVersion}
         lastSeenVersion={lastSeenVersion}
+        hideUpdateNotice={officeReadOnly || introUnfinished}
         onDismiss={handleWhatsNewDismiss}
         onOpenChangelog={handleOpenChangelog}
       />
 
+      {/* A hooks ask still on its way into `intro` (useIntroTour takes it a
+          render later) holds the MCP step back, so the tour opens on its
+          first step rather than on the MCP step alone. */}
+      {introShowing && (
+        <IntroDialog
+          officeState={officeState}
+          hooksAsk={intro}
+          mcpAsk={officeMcp.ask}
+          onMcpChoice={officeMcp.answer}
+          containerRef={containerRef}
+          zoom={editor.zoom}
+          panRef={editor.panRef}
+          installFailed={installFailed}
+          installPending={installPending}
+          onChoice={handleConsentChoice}
+          onClose={handleTourClose}
+          tutorial={tutorialSteps}
+          startChoices={introStartChoices ?? undefined}
+          replayed={introReplayed}
+          discordInvite={discordInvite}
+          onDiscordInvite={setDiscordInvite}
+          escapeSuppressed={
+            isSettingsOpen ||
+            isCharactersOpen ||
+            isChangelogOpen ||
+            showMigrationNotice ||
+            editor.isEditMode
+          }
+        />
+      )}
+
       <ConnectionIndicator />
+    </div>
+  );
+
+  return (
+    // Desktop: split view — the office region flexes to fill the space left of
+    // the terminal panel. Mobile: a column — the sliding office/terminal track
+    // on top, the agent-card bar pinned along the bottom.
+    <div
+      className={`w-full h-full relative overflow-hidden flex ${isMobile ? 'flex-col' : ''}`}
+      style={
+        isMobile && keyboard.clampHeight !== null ? { height: keyboard.clampHeight } : undefined
+      }
+    >
+      {isMobile ? (
+        <MobileShell
+          office={officeRegion}
+          shell={mobileShell}
+          drawer={terminalDrawer}
+          cards={cards}
+          paneIds={paneIds}
+          focusedAgentId={focusedAgentId}
+          terminalAvailable={terminalAvailable}
+          terminalUnavailableReason={terminalUnavailableReason}
+          directories={directories}
+          onAddDirectory={directoryEditor.add}
+          onEditDirectory={directoryEditor.edit}
+          onCloseCard={handleCloseCard}
+          onReorder={officeReadOnly ? undefined : saveCardOrder}
+          onOpenCharacters={officeReadOnly ? undefined : openCharacters}
+          keyboardOpen={keyboard.keyboardOpen}
+          menuSwipe={officeReadOnly ? undefined : menu.swipe}
+        />
+      ) : (
+        <>
+          {hasSidebar && (
+            <ConversationSidebar
+              open={sidebar.open}
+              onResume={resumeAndFocus}
+              onOpenAgent={openAgentFromSidebar}
+              statusFor={terminalDrawer.statusFor}
+              isSettingsOpen={isSettingsOpen}
+              onToggleSettings={() => setIsSettingsOpen((v) => !v)}
+              worktrees={officeReadOnly ? undefined : worktreesListing}
+              onSearch={setConversationSearch}
+              onAddDirectory={officeReadOnly ? undefined : directoryEditor.add}
+            />
+          )}
+
+          {officeRegion}
+
+          {/* The same cards, in the same order, as the phone's bar: every
+              main agent, external sessions included. A card with a terminal
+              pane is its tab (standalone); any other raises the agent's
+              editor terminal where there is one (VS Code) and selects its
+              character. */}
+          {!(isDebugMode && !terminalAvailable) && (
+            <AgentCardBar
+              cards={cards}
+              activeAgentId={terminalAvailable ? terminalDrawer.shownAgentId : null}
+              focusedAgentId={focusedAgentId}
+              getAppearance={terminalDrawer.getAppearance}
+              statusFor={terminalDrawer.statusFor}
+              onSelect={handleCardSelect}
+              onClose={handleCloseCard}
+              onReorder={officeReadOnly ? undefined : saveCardOrder}
+              trailing={
+                terminalAvailable && paneIds.length > 0 ? (
+                  <TerminalHideRibbon shown={terminalDrawer.isOpen} onHide={terminalDrawer.close} />
+                ) : undefined
+              }
+            />
+          )}
+
+          {/* Standalone with a terminal: terminalAvailable is only ever true when
+              the server reports a working PTY to a tokened session, which VS
+              Code's surface never does. In flow as a flex sibling so the office
+              region reflows beside it instead of being overlaid. */}
+          {terminalAvailable && (
+            <TerminalDrawer
+              agentIds={paneIds}
+              shownAgentId={terminalDrawer.shownAgentId}
+              isOpen={terminalDrawer.isOpen}
+              widthPx={terminalDrawer.widthPx}
+              onResizeStart={terminalDrawer.onResizeStart}
+              onStatusChange={terminalDrawer.onStatusChange}
+            />
+          )}
+        </>
+      )}
+
+      {/* Rendered at the composition root, not inside a launch surface: the
+          drawer that opens it lives in BottomToolbar on desktop and
+          MobileAgentBar on mobile, and both close as soon as it appears. */}
+      <DirectoryModal
+        isOpen={directoryEditor.modal.open}
+        editing={directoryEditor.modal.editing}
+        error={directoryEditor.error}
+        suggestions={directorySuggestions}
+        areas={areaLabels}
+        assignedAreas={directoryEditor.assignedAreas}
+        onSubmit={directoryEditor.submit}
+        onDelete={directoryEditor.remove}
+        onClose={directoryEditor.close}
+      />
+      <NewWorktreeModal
+        directory={newWorktree.asking?.directory ?? null}
+        options={newWorktree.asking?.options ?? null}
+        onSubmit={newWorktree.submit}
+        onClose={newWorktree.close}
+      />
+      <WorktreeRejectedModal rejection={worktrees.rejection} onClose={dismissWorktreeRejection} />
+      {/* A Worktree its agent left with uncommitted changes: asked in every
+          privileged office, both shells (read-only offices are never sent
+          any, and the server refuses their answers). */}
+      {!officeReadOnly && (
+        <WorktreeDecisionDialog
+          worktreesByDirectory={worktrees.byDirectory}
+          directories={directories}
+          error={worktrees.decisionError}
+        />
+      )}
+      {/* This office's × on an agent with uncommitted Worktree files: asked
+          before the agent is stopped. */}
+      <CloseAgentQuestionDialog
+        question={worktrees.closeQuestion}
+        directories={directories}
+        onDone={clearAgentCloseQuestion}
+      />
+      {/* This office's × on a PC shell with a command still running in it. */}
+      <PcShellCloseDialog />
+      <PcShellRejectedModal />
 
       <ChangelogModal
         isOpen={isChangelogOpen}
@@ -563,71 +1086,84 @@ function App() {
         currentVersion={extensionVersion}
       />
 
-      <SettingsModal
-        isOpen={isSettingsOpen}
-        onClose={() => setIsSettingsOpen(false)}
-        isDebugMode={isDebugMode}
-        onToggleDebugMode={handleToggleDebugMode}
-        alwaysShowOverlay={alwaysShowOverlay}
-        onToggleAlwaysShowOverlay={handleToggleAlwaysShowOverlay}
-        ghostHeadlessAgents={ghostHeadlessAgents}
-        onToggleGhostHeadlessAgents={handleToggleGhostHeadlessAgents}
-        externalAssetDirectories={externalAssetDirectories}
-        watchAllSessions={watchAllSessions}
-        onToggleWatchAllSessions={() => {
-          const newVal = !watchAllSessions;
-          setWatchAllSessions(newVal);
-          transport.send({ type: 'setWatchAllSessions', enabled: newVal });
+      {isMobile && !officeReadOnly && (
+        <MobileMenu
+          open={menu.open}
+          onOpen={menu.show}
+          onClose={menu.close}
+          swipeRef={menu.swipe}
+          onOpenSettings={() => setIsSettingsOpen(true)}
+          showConversations={terminalAvailable}
+          onResume={resumeAndFocus}
+          onOpenAgent={mobileShell.openAgent}
+          statusFor={terminalDrawer.statusFor}
+          worktrees={worktreesListing}
+          onSearch={setConversationSearch}
+          onAddDirectory={directoryEditor.add}
+        />
+      )}
+
+      {/* Every conversation, searched (the sidebar's search field, "See all"). */}
+      <ConversationSearch
+        scope={conversationSearch}
+        onClose={() => setConversationSearch(null)}
+        onResume={(sessionId, directoryPath) => {
+          resumeAndFocus(sessionId, directoryPath);
+          if (isMobile) menu.close();
         }}
-        hooksInstalled={claudeHooksInstalled}
-        onToggleHooksEnabled={() => {
-          // Toggle the DISPLAYED state (actual install), not the preference: when the two disagree — preference on,
-          // nothing installed while consent is pending — toggling the preference would turn hooks OFF for a user
-          // asking for ON. No optimistic local update either; both backends answer with the truthful hooksStatus this
-          // checkbox renders, so it lands correct instead of flickering when an install fails. The providerId is
-          // ECHOED from that row (never originated here), so nothing sends until the row has arrived.
-          const [rowProviderId] =
-            Object.entries(hooksInstalled).find(([id]) => id === 'claude') ?? [];
-          if (rowProviderId !== undefined) {
-            transport.send({
-              type: 'setHooksEnabled',
-              providerId: rowProviderId,
-              enabled: !claudeHooksInstalled,
-            });
+        onOpenAgent={(agentId) => {
+          if (isMobile) {
+            mobileShell.openAgent(agentId);
+            menu.close();
+          } else {
+            openAgentFromSidebar(agentId);
           }
         }}
-        showAreas={showAreas}
-        onToggleShowAreas={onToggleShowAreas}
-        showAreasAvailable={areasAvailable}
-        onExportLayout={handleExportLayout}
-        onImportLayout={handleImportLayout}
-        readOnly={readOnly}
+        statusFor={terminalDrawer.statusFor}
+        roomy={isMobile}
       />
+
+      {isCharactersOpen && !officeReadOnly && (
+        <CharactersView phone={isMobile} onClose={closeCharacters} />
+      )}
+
+      {/* A read-only office has no Settings: every change would be refused. */}
+      {!officeReadOnly && (
+        <SettingsWindow
+          isOpen={isSettingsOpen}
+          onClose={() => setIsSettingsOpen(false)}
+          env={{
+            general: {
+              areasAvailable,
+              runsTerminals: officeRunsTerminals(terminalAvailable),
+            },
+            agents: { terminalAvailable },
+            help: {
+              replayIntro: !introUnfinished
+                ? () => {
+                    setIntroReplayed(true);
+                    transport.send({ type: 'replayIntro' });
+                  }
+                : undefined,
+              // No ask and no greeter: the Guide joins seated, as any agent
+              // does, and its terminal opens focused like a + launch.
+              tutorial: tutorial.status && {
+                status: tutorial.status,
+                rejected: tutorial.rejected,
+                start: () => {
+                  expectLaunch();
+                  startTutorial(replayPalette(castStore.getState().profiles, Math.random()));
+                },
+              },
+              debugView: { on: isDebugMode, toggle: handleToggleDebugMode },
+            },
+            about: { version: extensionVersion },
+          }}
+        />
+      )}
 
       {showMigrationNotice && (
         <MigrationNotice onDismiss={() => setMigrationNoticeDismissed(true)} />
-      )}
-
-      {intro && (
-        <IntroBubble
-          officeState={officeState}
-          headline={intro.headline}
-          disclosure={intro.disclosure}
-          containerRef={containerRef}
-          zoom={editor.zoom}
-          panRef={editor.panRef}
-          installFailed={installFailed}
-          installPending={installPending}
-          onChoice={handleConsentChoice}
-          onClose={handleIntroClose}
-          escapeSuppressed={
-            isSettingsOpen ||
-            isChangelogOpen ||
-            isHooksInfoOpen ||
-            showMigrationNotice ||
-            editor.isEditMode
-          }
-        />
       )}
     </div>
   );

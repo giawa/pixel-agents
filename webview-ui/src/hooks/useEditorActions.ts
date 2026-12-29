@@ -1,9 +1,12 @@
 import { useCallback, useRef, useState } from 'react';
 
+import type { SectionKind, SectionStyle } from '../../../core/src/layout/sections.js';
+import { restyleSection, sectionStyleAt } from '../../../core/src/layout/sections.js';
 import type { ColorValue } from '../components/ui/types.js';
 import {
   CARPET_DEFAULT_ACCENT_COLOR,
   CARPET_DEFAULT_COLOR,
+  EDIT_OUTLINE_HIDE_MS,
   LAYOUT_SAVE_DEBOUNCE_MS,
   ZOOM_DEFAULT_DPR_FACTOR,
   ZOOM_MAX,
@@ -12,42 +15,48 @@ import {
 import type { ExpandDirection } from '../office/editor/editorActions.js';
 import {
   addArea,
-  canPlaceFurniture,
+  addPet,
+  areaStrokeErases,
+  dropFurniture,
   eraseArea,
   eraseCarpet,
+  eraseTile,
   expandLayout,
-  getWallPlacementRow,
-  moveFurniture,
+  firstWallLook,
+  furnitureAt,
+  isFloorTile,
   paintArea,
   paintCarpet,
   paintTile,
-  placeFurniture,
+  placeNewFurniture,
   removeArea,
-  removeFurniture,
+  removeFurnitureGroup,
+  removePet,
   renameArea,
-  rotateFurniture,
-  toggleFurnitureState,
+  rotateFurnitureGroup,
+  toggleFurnitureStates,
   updateAreaColor,
+  wallSetOf,
+  wallStrokeAdds,
+  wallStrokeTile,
 } from '../office/editor/editorActions.js';
 import type { EditorState } from '../office/editor/editorState.js';
+import { sectionKindOf } from '../office/editor/editorState.js';
 import type { OfficeState } from '../office/engine/officeState.js';
-import {
-  getCatalogEntry,
-  getRotatedType,
-  getToggledType,
-} from '../office/layout/furnitureCatalog.js';
+import { getRotatedType, getToggledType } from '../office/layout/furnitureCatalog.js';
 import type {
   EditTool as EditToolType,
   OfficeLayout,
-  PlacedFurniture,
-  PlacedPet,
   TileType as TileTypeVal,
 } from '../office/types.js';
 import { EditTool } from '../office/types.js';
 import { TileType } from '../office/types.js';
+import { closePcShellsThen } from '../pcShells/pcShellStore.js';
 import { transport } from '../transport/index.js';
+import type { FurnitureColorActions } from './useFurnitureColorActions.js';
+import { useFurnitureColorActions } from './useFurnitureColorActions.js';
 
-interface EditorActions {
+interface EditorActions extends Omit<FurnitureColorActions, 'pickColorAt'> {
   isEditMode: boolean;
   editorTick: number;
   isDirty: boolean;
@@ -57,15 +66,12 @@ interface EditorActions {
   setLastSavedLayout: (layout: OfficeLayout) => void;
   /** Clear the dirty flag (used after a browser import applies a new saved baseline). */
   markClean: () => void;
-  handleOpenClaude: () => void;
   handleToggleEditMode: () => void;
   handleToolChange: (tool: EditToolType) => void;
   handleTileTypeChange: (type: TileTypeVal) => void;
   handleFloorColorChange: (color: ColorValue) => void;
   handleWallColorChange: (color: ColorValue) => void;
   handleWallSetChange: (setIndex: number) => void;
-  handleSelectedFurnitureColorChange: (color: ColorValue | null) => void;
-  handlePickedFurnitureColorChange: (color: ColorValue | null) => void;
   handleFurnitureTypeChange: (type: string) => void; // FurnitureType enum or asset ID
   handleDeleteSelected: () => void;
   handleRotateSelected: () => void;
@@ -75,10 +81,12 @@ interface EditorActions {
   handleReset: () => void;
   handleSave: () => void;
   handleZoomChange: (zoom: number) => void;
-  handleEditorTileAction: (col: number, row: number) => void;
+  /** `additive`: Shift held on the press (a section pick adds to the picked ones). */
+  handleEditorTileAction: (col: number, row: number, opts?: { additive?: boolean }) => void;
   handleEditorEraseAction: (col: number, row: number) => void;
   handleEditorSelectionChange: () => void;
-  handleDragMove: (uid: string, newCol: number, newRow: number) => void;
+  /** A furniture drag released at (col,row): move it there, or drop a copy with `duplicate`. */
+  handleDrop: (uid: string, col: number, row: number, opts: { duplicate: boolean }) => void;
   handlePetToggle: (petType: number, active: boolean) => void;
   // Carpet state + handlers
   carpetVariant: number;
@@ -107,6 +115,13 @@ function defaultZoom(): number {
   return Math.max(ZOOM_MIN, Math.round(ZOOM_DEFAULT_DPR_FACTOR * dpr));
 }
 
+/** A wall's set and colour become the wall brush (the colour only when the wall has one). */
+function takeWallBrush(editorState: EditorState, layout: OfficeLayout, idx: number): void {
+  const color = layout.tileColors?.[idx];
+  if (color) editorState.wallColor = { ...color };
+  editorState.selectedWallSet = wallSetOf(layout, idx);
+}
+
 export function useEditorActions(
   getOfficeState: () => OfficeState,
   editorState: EditorState,
@@ -128,9 +143,17 @@ export function useEditorActions(
   const lastSavedLayoutRef = useRef<OfficeLayout | null>(null);
 
   // Called by useExtensionMessages on layoutLoaded to set the initial checkpoint
-  const setLastSavedLayout = useCallback((layout: OfficeLayout) => {
-    lastSavedLayoutRef.current = structuredClone(layout);
-  }, []);
+  // An outside layout (another office's save, an agent's edit, an import) replaces
+  // the office: the editor's undo history describes a layout that is gone, and
+  // undoing into it would silently discard that newer work.
+  const setLastSavedLayout = useCallback(
+    (layout: OfficeLayout) => {
+      lastSavedLayoutRef.current = structuredClone(layout);
+      editorState.undoStack = [];
+      editorState.redoStack = [];
+    },
+    [editorState],
+  );
 
   // Clear the dirty flag after a browser layout import: the imported layout is the
   // new saved baseline (already persisted via saveLayout). setIsDirty also forces a
@@ -148,70 +171,156 @@ export function useEditorActions(
     }, LAYOUT_SAVE_DEBOUNCE_MS);
   }, []);
 
-  // Apply a layout edit: push undo, clear redo, rebuild state, save, mark dirty
-  const applyEdit = useCallback(
-    (newLayout: OfficeLayout) => {
+  /** Send `layout` now, dropping a debounced save still pending: the editor turns
+   *  clean (or closes) at once, which lifts the agents' editing lock, and a late
+   *  save would overwrite an agent's edit made in between. */
+  const flushSave = useCallback((layout: OfficeLayout) => {
+    if (saveTimerRef.current) {
+      clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+    transport.send({ type: 'saveLayout', layout: layout as unknown as Record<string, unknown> });
+  }, []);
+
+  const bumpTick = useCallback(() => setEditorTick((n) => n + 1), []);
+
+  /**
+   * Apply a layout edit: rebuild state, save, mark dirty — and push undo
+   * unless the edit continues the undo session the newest entry already
+   * covers (a stroke, a slider run; see EditorState.beginEdit). An edit that
+   * returns the current layout unchanged is a no-op.
+   */
+  const commitLayout = useCallback(
+    (newLayout: OfficeLayout, session: string | null) => {
       const os = getOfficeState();
-      editorState.pushUndo(os.getLayout());
-      editorState.clearRedo();
+      if (newLayout === os.getLayout()) return; // the edit changed nothing
+      if (editorState.beginEdit(session)) {
+        editorState.pushUndo(os.getLayout());
+        editorState.clearRedo();
+      }
       editorState.isDirty = true;
       setIsDirty(true);
       os.rebuildFromLayout(newLayout);
       saveLayout(newLayout);
-      setEditorTick((n) => n + 1);
+      bumpTick();
     },
-    [getOfficeState, editorState, saveLayout],
+    [getOfficeState, editorState, saveLayout, bumpTick],
   );
 
-  const handleOpenClaude = useCallback(() => {
-    transport.send({ type: 'launchAgent' });
-  }, []);
+  /** A discrete edit: always its own undo entry. */
+  const applyEdit = useCallback(
+    (newLayout: OfficeLayout) => commitLayout(newLayout, null),
+    [commitLayout],
+  );
+
+  /**
+   * One tile of a click-drag stroke (floor, wall, erase, carpet): the whole
+   * stroke shares one undo entry. The stroke is closed on mouse up / mouse
+   * leave / tool change / Esc via `editorState.endStroke()`.
+   */
+  const applyStrokeEdit = useCallback(
+    (newLayout: OfficeLayout) => commitLayout(newLayout, 'stroke'),
+    [commitLayout],
+  );
+
+  const colorActions = useFurnitureColorActions(
+    getOfficeState,
+    editorState,
+    commitLayout,
+    bumpTick,
+  );
+
+  /** Whether the Select tool of this kind is out with sections picked. */
+  const sectionsPicked = useCallback(
+    (kind: SectionKind): boolean => {
+      return sectionKindOf(editorState.activeTool) === kind && editorState.section?.kind === kind;
+    },
+    [editorState],
+  );
+
+  /** Make the panel's brush the look of a tile (sliders and thumbnails follow). */
+  const takeBrushFrom = useCallback(
+    (layout: OfficeLayout, idx: number) => {
+      const style = sectionStyleAt(layout, idx);
+      if (style?.kind === 'floor') {
+        editorState.selectedTileType = style.tileType;
+        editorState.floorColor = style.color;
+      } else if (style?.kind === 'wall') {
+        editorState.selectedWallSet = style.set;
+        editorState.wallColor = style.color;
+      }
+    },
+    [editorState],
+  );
+
+  /**
+   * The panel's brush changed with sections picked: restyle all of them to it,
+   * live. Every restyle of one pick shares an undo entry.
+   */
+  const restylePickedSections = useCallback(
+    (kind: SectionKind) => {
+      const picked = editorState.section;
+      if (!picked || !sectionsPicked(kind)) return;
+      const style: SectionStyle =
+        kind === 'floor'
+          ? { kind, tileType: editorState.selectedTileType, color: editorState.floorColor }
+          : { kind, set: editorState.selectedWallSet, color: editorState.wallColor };
+      const layout = getOfficeState().getLayout();
+      // Out of the way while the colour changes; back once it settles.
+      editorState.outlineHiddenUntil = performance.now() + EDIT_OUTLINE_HIDE_MS;
+      commitLayout(
+        restyleSection(layout, picked.tiles, style),
+        `section:${editorState.sectionPicks}`,
+      );
+    },
+    [editorState, getOfficeState, commitLayout, sectionsPicked],
+  );
+
+  /** After undo / redo: re-find the picked sections (see EditorState.repickSections). */
+  const repickSectionsAfter = useCallback(
+    (before: OfficeLayout, after: OfficeLayout) => {
+      const anchor = editorState.repickSections(before, after);
+      if (anchor !== null) takeBrushFrom(after, anchor);
+    },
+    [editorState, takeBrushFrom],
+  );
 
   const handleToggleEditMode = useCallback(() => {
+    // Closing with a save still pending: send it before the lock lifts.
+    if (editorState.isEditMode && saveTimerRef.current) flushSave(getOfficeState().getLayout());
     setIsEditMode((prev) => {
       const next = !prev;
       editorState.isEditMode = next;
       if (next) {
-        // Initialize wallColor from existing wall tiles so new walls match
-        const os = getOfficeState();
-        const layout = os.getLayout();
-        if (layout.tileColors) {
-          for (let i = 0; i < layout.tiles.length; i++) {
-            if (layout.tiles[i] === TileType.WALL && layout.tileColors[i]) {
-              editorState.wallColor = { ...layout.tileColors[i]! };
-              break;
-            }
-          }
+        // Initialize the wall brush from an existing wall so new walls match
+        const look = firstWallLook(getOfficeState().getLayout());
+        if (look) {
+          editorState.wallColor = { ...look.color };
+          editorState.selectedWallSet = look.set;
         }
       } else {
         editorState.clearSelection();
         editorState.clearGhost();
         editorState.clearDrag();
-        wallColorEditActiveRef.current = false;
+        editorState.endStroke();
+        editorState.section = null;
       }
       return next;
     });
-  }, [editorState, getOfficeState]);
+  }, [editorState, getOfficeState, flushSave]);
 
   // Tool toggle: clicking already-active tool deselects it (returns to SELECT)
   const handleToolChange = useCallback(
     (tool: EditToolType) => {
       const next = editorState.activeTool === tool ? EditTool.SELECT : tool;
       editorState.activeTool = next;
+      editorState.section = null;
       editorState.clearSelection();
       editorState.clearGhost();
       editorState.clearDrag();
-      colorEditUidRef.current = null;
-      wallColorEditActiveRef.current = false;
-      // Reset carpet stroke buffer whenever leaving the carpet paint flow so the
-      // next click starts a fresh undo entry.
-      if (next !== EditTool.CARPET_PAINT) {
-        editorState.carpetStrokeInitialLayout = null;
-        editorState.carpetDragErasing = null;
-      }
-      if (next !== EditTool.AREA_PAINT) {
-        editorState.areaDragErasing = null;
-      }
+      // A stroke (or slider run) never spans a tool change — close it so the
+      // next edit starts a fresh undo entry.
+      editorState.endStroke();
       setEditorTick((n) => n + 1);
     },
     [editorState],
@@ -327,114 +436,54 @@ export function useEditorActions(
     (type: TileTypeVal) => {
       editorState.selectedTileType = type;
       setEditorTick((n) => n + 1);
+      restylePickedSections('floor');
     },
-    [editorState],
+    [editorState, restylePickedSections],
   );
 
   const handleFloorColorChange = useCallback(
     (color: ColorValue) => {
       editorState.floorColor = color;
       setEditorTick((n) => n + 1);
+      restylePickedSections('floor');
     },
-    [editorState],
+    [editorState, restylePickedSections],
   );
 
-  // Track whether we've already pushed undo for the current wall color editing session
-  const wallColorEditActiveRef = useRef(false);
-
+  // The colour new walls are painted in (like the floor's: walls already
+  // standing keep theirs until painted over) — or, with sections picked, the
+  // colour they all take.
   const handleWallColorChange = useCallback(
     (color: ColorValue) => {
       editorState.wallColor = color;
-
-      // Update all existing wall tiles to the new color
-      const os = getOfficeState();
-      const layout = os.getLayout();
-      const existingColors = layout.tileColors || new Array(layout.tiles.length).fill(null);
-      const newColors = [...existingColors];
-      let changed = false;
-      for (let i = 0; i < layout.tiles.length; i++) {
-        if (layout.tiles[i] === TileType.WALL) {
-          newColors[i] = { ...color };
-          changed = true;
-        }
-      }
-      if (changed) {
-        // Push undo only once per editing session (first slider touch)
-        if (!wallColorEditActiveRef.current) {
-          editorState.pushUndo(layout);
-          editorState.clearRedo();
-          wallColorEditActiveRef.current = true;
-        }
-        const newLayout = { ...layout, tileColors: newColors };
-        editorState.isDirty = true;
-        setIsDirty(true);
-        os.rebuildFromLayout(newLayout);
-        saveLayout(newLayout);
-      }
       setEditorTick((n) => n + 1);
+      restylePickedSections('wall');
     },
-    [editorState, getOfficeState, saveLayout],
+    [editorState, restylePickedSections],
   );
 
   const handleWallSetChange = useCallback(
     (setIndex: number) => {
       editorState.selectedWallSet = setIndex;
       setEditorTick((n) => n + 1);
+      restylePickedSections('wall');
     },
-    [editorState],
-  );
-
-  // Track which uid we've already pushed undo for during color editing
-  // so dragging sliders doesn't create N undo entries
-  const colorEditUidRef = useRef<string | null>(null);
-
-  const handleSelectedFurnitureColorChange = useCallback(
-    (color: ColorValue | null) => {
-      const uid = editorState.selectedFurnitureUid;
-      if (!uid) return;
-      const os = getOfficeState();
-      const layout = os.getLayout();
-
-      // Push undo only once per selection (first slider touch)
-      if (colorEditUidRef.current !== uid) {
-        editorState.pushUndo(layout);
-        editorState.clearRedo();
-        colorEditUidRef.current = uid;
-      }
-
-      // Update color on the placed furniture item (null removes color)
-      const newFurniture = layout.furniture.map((f) =>
-        f.uid === uid ? { ...f, color: color ?? undefined } : f,
-      );
-      const newLayout = { ...layout, furniture: newFurniture };
-
-      editorState.isDirty = true;
-      setIsDirty(true);
-      os.rebuildFromLayout(newLayout);
-      saveLayout(newLayout);
-      setEditorTick((n) => n + 1);
-    },
-    [getOfficeState, editorState, saveLayout],
-  );
-
-  // Color applied to NEWLY placed furniture (and the palette/ghost previews).
-  // Stored imperatively on editorState; placement reads it in the click handler.
-  const handlePickedFurnitureColorChange = useCallback(
-    (color: ColorValue | null) => {
-      editorState.pickedFurnitureColor = color;
-      setEditorTick((n) => n + 1);
-    },
-    [editorState],
+    [editorState, restylePickedSections],
   );
 
   const handleFurnitureTypeChange = useCallback(
     (type: string) => {
-      // Clicking the same item deselects it (no ghost), stays in furniture mode
-      if (editorState.selectedFurnitureType === type) {
-        editorState.selectedFurnitureType = '';
+      // Clicking the same item deselects it (no ghost), stays in furniture mode.
+      // A catalog item is placed in the palette colour — any colour the Copy
+      // tool lifted leaves with the item it was lifted for.
+      if (editorState.placingType === type) {
+        editorState.placing = null;
         editorState.clearGhost();
       } else {
-        editorState.selectedFurnitureType = type;
+        editorState.placing = { type };
+        // Picking from the catalog means "place this", not "edit that" — drop any
+        // placed selection so R/T have exactly one target.
+        editorState.clearSelection();
       }
       setEditorTick((n) => n + 1);
     },
@@ -442,125 +491,146 @@ export function useEditorActions(
   );
 
   const handleDeleteSelected = useCallback(() => {
-    const uid = editorState.selectedFurnitureUid;
-    if (!uid) return;
+    const uids = editorState.selectedUids;
+    if (uids.length === 0) return;
     const os = getOfficeState();
-    const newLayout = removeFurniture(os.getLayout(), uid);
-    if (newLayout !== os.getLayout()) {
-      applyEdit(newLayout);
-      editorState.clearSelection();
-      colorEditUidRef.current = null;
-    }
+    const remove = () => {
+      const newLayout = removeFurnitureGroup(os.getLayout(), uids);
+      if (newLayout !== os.getLayout()) {
+        applyEdit(newLayout);
+        editorState.clearSelection();
+      }
+    };
+    // Deleting a PC is closing its shell: every live shell of what would go is
+    // closed first (asking, as its × does, while a command runs), then the
+    // pieces go. With none, at once.
+    const kept = new Set(removeFurnitureGroup(os.getLayout(), uids).furniture.map((f) => f.uid));
+    const shells = os
+      .getLayout()
+      .furniture.filter((f) => !kept.has(f.uid))
+      .flatMap((f) => os.pieces.shellOf(f.uid)?.id ?? []);
+    closePcShellsThen(shells, remove);
   }, [getOfficeState, editorState, applyEdit]);
 
   const handleRotateSelected = useCallback(() => {
-    // If in furniture placement mode, cycle the selected type through the rotation group
-    if (editorState.activeTool === EditTool.FURNITURE_PLACE) {
-      const rotated = getRotatedType(editorState.selectedFurnitureType, 'cw');
-      if (rotated) {
-        editorState.selectedFurnitureType = rotated;
-        setEditorTick((n) => n + 1);
+    // A placed item is only ever selected when no catalog item is (picking one
+    // clears the selection), so selection wins: rotating with the Furniture tab
+    // open must still turn the item the rotate button is pointing at.
+    const uid = editorState.selectedFurnitureUid;
+    // In furniture placement mode with nothing selected, cycle the catalog type
+    // through its rotation group instead (rotates the ghost preview).
+    if (!uid && editorState.activeTool === EditTool.FURNITURE_PLACE) {
+      const rotated = editorState.placing && getRotatedType(editorState.placing.type, 'cw');
+      if (editorState.placing && rotated) {
+        editorState.placing = { ...editorState.placing, type: rotated };
+        bumpTick();
       }
       return;
     }
-    // Otherwise rotate the selected placed furniture
-    const uid = editorState.selectedFurnitureUid;
     if (!uid) return;
     const os = getOfficeState();
-    const newLayout = rotateFurniture(os.getLayout(), uid, 'cw');
+    const newLayout = rotateFurnitureGroup(os.getLayout(), editorState.selectedUids, 'cw');
     if (newLayout !== os.getLayout()) {
       applyEdit(newLayout);
     }
-  }, [getOfficeState, editorState, applyEdit]);
+  }, [getOfficeState, editorState, applyEdit, bumpTick]);
 
   const handleToggleState = useCallback(() => {
-    // If in furniture placement mode, toggle the selected type's state
-    if (editorState.activeTool === EditTool.FURNITURE_PLACE) {
-      const toggled = getToggledType(editorState.selectedFurnitureType);
-      if (toggled) {
-        editorState.selectedFurnitureType = toggled;
-        setEditorTick((n) => n + 1);
+    // Same precedence as rotate: a selected placed item wins over the catalog
+    // type, so T works with the Furniture tab open.
+    const uid = editorState.selectedFurnitureUid;
+    if (!uid && editorState.activeTool === EditTool.FURNITURE_PLACE) {
+      const toggled = editorState.placing && getToggledType(editorState.placing.type);
+      if (editorState.placing && toggled) {
+        editorState.placing = { ...editorState.placing, type: toggled };
+        bumpTick();
       }
       return;
     }
-    // Otherwise toggle the selected placed furniture's state
-    const uid = editorState.selectedFurnitureUid;
     if (!uid) return;
     const os = getOfficeState();
-    const newLayout = toggleFurnitureState(os.getLayout(), uid);
+    const newLayout = toggleFurnitureStates(os.getLayout(), editorState.selectedUids);
     if (newLayout !== os.getLayout()) {
       applyEdit(newLayout);
     }
-  }, [getOfficeState, editorState, applyEdit]);
+  }, [getOfficeState, editorState, applyEdit, bumpTick]);
 
   const handleUndo = useCallback(() => {
     const prev = editorState.popUndo();
     if (!prev) return;
+    editorState.endStroke(); // the next edit can't extend an entry that's been undone
     const os = getOfficeState();
     // Push current layout to redo stack before restoring
-    editorState.pushRedo(os.getLayout());
+    const before = os.getLayout();
+    editorState.pushRedo(before);
     os.rebuildFromLayout(prev);
+    repickSectionsAfter(before, prev);
     saveLayout(prev);
     editorState.isDirty = true;
     setIsDirty(true);
     setEditorTick((n) => n + 1);
-  }, [getOfficeState, editorState, saveLayout]);
+  }, [getOfficeState, editorState, saveLayout, repickSectionsAfter]);
 
   const handleRedo = useCallback(() => {
     const next = editorState.popRedo();
     if (!next) return;
+    editorState.endStroke();
     const os = getOfficeState();
     // Push current layout to undo stack before restoring
-    editorState.pushUndo(os.getLayout());
+    const before = os.getLayout();
+    editorState.pushUndo(before);
     os.rebuildFromLayout(next);
+    repickSectionsAfter(before, next);
     saveLayout(next);
     editorState.isDirty = true;
     setIsDirty(true);
     setEditorTick((n) => n + 1);
-  }, [getOfficeState, editorState, saveLayout]);
+  }, [getOfficeState, editorState, saveLayout, repickSectionsAfter]);
 
   const handleReset = useCallback(() => {
     if (!lastSavedLayoutRef.current) return;
     const saved = structuredClone(lastSavedLayoutRef.current);
     applyEdit(saved);
+    flushSave(saved);
     editorState.reset();
     setIsDirty(false);
-  }, [editorState, applyEdit]);
+  }, [editorState, applyEdit, flushSave]);
 
   const handleSave = useCallback(() => {
-    // Flush any pending debounced save immediately
-    if (saveTimerRef.current) {
-      clearTimeout(saveTimerRef.current);
-      saveTimerRef.current = null;
-    }
-    const os = getOfficeState();
-    const layout = os.getLayout();
+    const layout = getOfficeState().getLayout();
     lastSavedLayoutRef.current = structuredClone(layout);
-    transport.send({ type: 'saveLayout', layout: layout as unknown as Record<string, unknown> });
+    flushSave(layout);
     editorState.isDirty = false;
     setIsDirty(false);
-  }, [getOfficeState, editorState]);
+  }, [getOfficeState, editorState, flushSave]);
 
   // Notify React that imperative editor selection changed (e.g., from OfficeCanvas mouseUp)
-  const handleEditorSelectionChange = useCallback(() => {
-    colorEditUidRef.current = null;
-    setEditorTick((n) => n + 1);
-  }, []);
+  const handleEditorSelectionChange = bumpTick;
 
   const handleZoomChange = useCallback((newZoom: number) => {
     setZoom(Math.max(ZOOM_MIN, Math.min(ZOOM_MAX, newZoom)));
   }, []);
 
-  const handleDragMove = useCallback(
-    (uid: string, newCol: number, newRow: number) => {
-      const os = getOfficeState();
-      const layout = os.getLayout();
-      const newLayout = moveFurniture(layout, uid, newCol, newRow);
-      if (newLayout !== layout) {
-        applyEdit(newLayout);
+  /**
+   * A furniture drag released at (col,row): validate, commit, and settle the
+   * selection in one place — a copy is left selected so R / T / the colour
+   * sliders act on what was just dropped; a moved selection of several items
+   * stays selected; a single moved item (or a refused drop of one) leaves
+   * nothing selected. Dragging a selected item carries the whole selection.
+   */
+  const handleDrop = useCallback(
+    (uid: string, col: number, row: number, opts: { duplicate: boolean }) => {
+      const group = editorState.dragUid === uid ? editorState.dragGroup() : [uid];
+      const result = dropFurniture(getOfficeState().getLayout(), group, col, row, opts);
+      if (result) {
+        applyEdit(result.layout);
+        editorState.setSelectionGroup(result.selected);
+      } else if (group.length === 1) {
+        editorState.clearSelection();
       }
+      bumpTick();
     },
-    [getOfficeState, applyEdit],
+    [getOfficeState, editorState, applyEdit, bumpTick],
   );
 
   /**
@@ -610,312 +680,189 @@ export function useEditorActions(
 
   const handlePetToggle = useCallback(
     (petType: number, active: boolean) => {
-      const os = getOfficeState();
-      const layout = os.getLayout();
-      const currentPets: PlacedPet[] = layout.pets ?? [];
-
-      let newPets: PlacedPet[];
-      if (active) {
-        // Idempotent: if this pet type is already placed, no-op (prevent double-write).
-        if (currentPets.some((p) => p.petType === petType)) {
-          return;
-        }
-        newPets = [...currentPets, { id: crypto.randomUUID(), petType }];
-      } else {
-        newPets = currentPets.filter((p) => p.petType !== petType);
-        // Idempotent: nothing to remove → no-op.
-        if (newPets.length === currentPets.length) {
-          return;
-        }
-      }
-
-      const newLayout: OfficeLayout = { ...layout, pets: newPets };
-      applyEdit(newLayout);
+      const layout = getOfficeState().getLayout();
+      // Idempotent both ways (core's addPet / removePet): a type already placed, or
+      // none to remove, leaves the layout as it is, which commitLayout skips.
+      applyEdit(active ? addPet(layout, petType, crypto.randomUUID()) : removePet(layout, petType));
     },
     [getOfficeState, applyEdit],
   );
 
+  /**
+   * The active tool acting on (col,row): a click, or a tile crossed while
+   * dragging. Selecting and dragging placed items never get here — the canvas
+   * resolves those itself — so each case is a tool applying its edit.
+   */
   const handleEditorTileAction = useCallback(
-    (col: number, row: number) => {
-      const os = getOfficeState();
-      let layout = os.getLayout();
-      let effectiveCol = col;
-      let effectiveRow = row;
-
-      // Handle ghost border expansion for floor/wall tools
-      if (
-        editorState.activeTool === EditTool.TILE_PAINT ||
-        editorState.activeTool === EditTool.WALL_PAINT
-      ) {
-        const expansion = maybeExpand(layout, col, row);
-        if (expansion) {
-          layout = expansion.layout;
-          effectiveCol = expansion.col;
-          effectiveRow = expansion.row;
-          // Rebuild from expanded layout first, shifting character positions
-          os.rebuildFromLayout(layout, expansion.shift);
-        }
-      }
-
-      if (editorState.activeTool === EditTool.TILE_PAINT) {
-        const newLayout = paintTile(
-          layout,
-          effectiveCol,
-          effectiveRow,
-          editorState.selectedTileType,
-          editorState.floorColor,
-        );
-        if (newLayout !== layout) {
-          applyEdit(newLayout);
-        }
-      } else if (editorState.activeTool === EditTool.WALL_PAINT) {
-        const idx = effectiveRow * layout.cols + effectiveCol;
-        const isWall = layout.tiles[idx] === TileType.WALL;
-
-        // First tile of drag sets direction
-        if (editorState.wallDragAdding === null) {
-          editorState.wallDragAdding = !isWall;
-        }
-
-        if (editorState.wallDragAdding) {
-          // Add wall with color
-          const newLayout = paintTile(
-            layout,
-            effectiveCol,
-            effectiveRow,
-            TileType.WALL,
-            editorState.wallColor,
-          );
-          if (newLayout !== layout) {
-            applyEdit(newLayout);
-          }
-        } else {
-          // Remove wall → paint floor with current floor settings
-          if (isWall) {
-            const newLayout = paintTile(
-              layout,
-              effectiveCol,
-              effectiveRow,
-              editorState.selectedTileType,
-              editorState.floorColor,
-            );
-            if (newLayout !== layout) {
-              applyEdit(newLayout);
-            }
-          }
-        }
-      } else if (editorState.activeTool === EditTool.ERASE) {
-        if (col < 0 || col >= layout.cols || row < 0 || row >= layout.rows) return;
-        const idx = row * layout.cols + col;
-        if (layout.tiles[idx] === TileType.VOID) return;
-        const newLayout = paintTile(layout, col, row, TileType.VOID);
-        if (newLayout !== layout) {
-          applyEdit(newLayout);
-        }
-      } else if (editorState.activeTool === EditTool.FURNITURE_PLACE) {
-        const type = editorState.selectedFurnitureType;
-        if (type === '') {
-          // No item selected — act like SELECT (find furniture hit)
-          const hit = layout.furniture.find((f) => {
-            const entry = getCatalogEntry(f.type);
-            if (!entry) return false;
-            return (
-              col >= f.col &&
-              col < f.col + entry.footprintW &&
-              row >= f.row &&
-              row < f.row + entry.footprintH
-            );
-          });
-          editorState.selectedFurnitureUid = hit ? hit.uid : null;
-          setEditorTick((n) => n + 1);
-        } else {
-          const placementRow = getWallPlacementRow(type, row);
-          if (!canPlaceFurniture(layout, type, col, placementRow)) return;
-          const uid = `f-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-          const placed: PlacedFurniture = { uid, type, col, row: placementRow };
-          if (editorState.pickedFurnitureColor) {
-            placed.color = { ...editorState.pickedFurnitureColor };
-          }
-          const newLayout = placeFurniture(layout, placed);
-          if (newLayout !== layout) {
-            applyEdit(newLayout);
-          }
-        }
-      } else if (editorState.activeTool === EditTool.FURNITURE_PICK) {
-        // Find furniture at clicked tile, copy its type and color for placement
-        const hit = layout.furniture.find((f) => {
-          const entry = getCatalogEntry(f.type);
-          if (!entry) return false;
-          return (
-            col >= f.col &&
-            col < f.col + entry.footprintW &&
-            row >= f.row &&
-            row < f.row + entry.footprintH
-          );
-        });
-        if (hit) {
-          editorState.selectedFurnitureType = hit.type;
-          editorState.pickedFurnitureColor = hit.color ? { ...hit.color } : null;
-          editorState.activeTool = EditTool.FURNITURE_PLACE;
-        }
-        setEditorTick((n) => n + 1);
-      } else if (editorState.activeTool === EditTool.EYEDROPPER) {
-        const idx = row * layout.cols + col;
-        const tile = layout.tiles[idx];
-        if (tile !== undefined && tile !== TileType.WALL && tile !== TileType.VOID) {
-          editorState.selectedTileType = tile;
-          const color = layout.tileColors?.[idx];
-          if (color) {
-            editorState.floorColor = { ...color };
-          }
-          editorState.activeTool = EditTool.TILE_PAINT;
-        } else if (tile === TileType.WALL) {
-          // Pick wall color and switch to wall tool
-          const color = layout.tileColors?.[idx];
-          if (color) {
-            editorState.wallColor = { ...color };
-          }
-          editorState.activeTool = EditTool.WALL_PAINT;
-        }
-        setEditorTick((n) => n + 1);
-      } else if (editorState.activeTool === EditTool.AREA_PAINT) {
-        // Area paint/erase is direction-aware: the first tile of a drag decides
-        // whether the rest of the stroke paints (default) or erases (when the
-        // first tile already had this label). Each tile pushes its own undo
-        // entry — area painting is deliberate and low-velocity, unlike carpet.
-        if (col < 0 || col >= layout.cols || row < 0 || row >= layout.rows) return;
-        const label = editorState.selectedAreaLabel;
-        if (!label) return;
-        const idx = row * layout.cols + col;
-        const tileVal = layout.tiles[idx];
-        if (tileVal === TileType.VOID || tileVal === TileType.WALL) return;
-
-        if (editorState.areaDragErasing === null) {
-          const existing = layout.areaTiles?.[idx] ?? null;
-          editorState.areaDragErasing = existing === label;
-        }
-        const newLayout = editorState.areaDragErasing
-          ? eraseArea(layout, col, row)
-          : paintArea(layout, col, row, label);
-        if (newLayout !== layout) {
-          applyEdit(newLayout);
-        }
-      } else if (editorState.activeTool === EditTool.CARPET_PAINT) {
-        // Drag-paint carpet with stroke-based undo: snapshot once per stroke, then
-        // mutate in-place without pushing further undo entries. Stroke resets
-        // happen in OfficeCanvas onMouseUp/onMouseLeave and on tool change.
-        if (col < 0 || col >= layout.cols || row < 0 || row >= layout.rows) return;
-        const idx = row * layout.cols + col;
-        const tileVal = layout.tiles[idx];
-        if (tileVal === TileType.VOID || tileVal === TileType.WALL) return;
-
-        // Snapshot the layout exactly once per stroke for undo.
-        if (editorState.carpetStrokeInitialLayout === null) {
-          editorState.carpetStrokeInitialLayout = layout;
-          editorState.pushUndo(layout);
-          editorState.clearRedo();
-        }
-
-        const newLayout = paintCarpet(
-          layout,
-          col,
-          row,
-          editorState.carpetVariant,
-          editorState.carpetColor,
-          editorState.carpetAccentColor,
-        );
-        if (newLayout !== layout) {
-          editorState.isDirty = true;
-          setIsDirty(true);
-          os.rebuildFromLayout(newLayout);
-          saveLayout(newLayout);
-          setEditorTick((n) => n + 1);
-        }
-      } else if (editorState.activeTool === EditTool.CARPET_PICK) {
-        if (col < 0 || col >= layout.cols || row < 0 || row >= layout.rows) return;
-        const idx = row * layout.cols + col;
-        const tile = layout.carpetTiles?.[idx];
-        if (!tile) return;
-        editorState.carpetVariant = tile.variant;
-        setCarpetVariantState(tile.variant);
-        if (tile.color) {
-          const next = { ...tile.color };
-          editorState.carpetColor = next;
-          setCarpetColorState(next);
-        }
-        if (tile.accentColor) {
-          const next = { ...tile.accentColor };
-          editorState.carpetAccentColor = next;
-          setCarpetAccentColorState(next);
-        }
-        editorState.activeTool = EditTool.CARPET_PAINT;
-        setEditorTick((n) => n + 1);
-      } else if (editorState.activeTool === EditTool.SELECT) {
-        const hit = layout.furniture.find((f) => {
-          const entry = getCatalogEntry(f.type);
-          if (!entry) return false;
-          return (
-            col >= f.col &&
-            col < f.col + entry.footprintW &&
-            row >= f.row &&
-            row < f.row + entry.footprintH
-          );
-        });
-        editorState.selectedFurnitureUid = hit ? hit.uid : null;
-        setEditorTick((n) => n + 1);
-      }
-    },
-    [getOfficeState, editorState, applyEdit, maybeExpand, saveLayout],
-  );
-
-  const handleEditorEraseAction = useCallback(
-    (col: number, row: number) => {
+    (col: number, row: number, opts?: { additive?: boolean }) => {
       const os = getOfficeState();
       const layout = os.getLayout();
-      if (col < 0 || col >= layout.cols || row < 0 || row >= layout.rows) return;
-
-      // Right-click while in AREA_PAINT unconditionally clears the area on the
-      // dragged tile (regardless of which label is selected). Per-tile undo
-      // matches the left-click area paint semantics.
-      if (editorState.activeTool === EditTool.AREA_PAINT) {
-        if (!layout.areaTiles || layout.areaTiles[row * layout.cols + col] == null) return;
-        const newLayout = eraseArea(layout, col, row);
-        if (newLayout !== layout) {
-          applyEdit(newLayout);
+      switch (editorState.activeTool) {
+        case EditTool.TILE_PAINT:
+        case EditTool.WALL_PAINT: {
+          // Floor and wall tools grow the grid when they hit the ghost border;
+          // rebuild from the expanded layout first, shifting characters along.
+          const expansion = maybeExpand(layout, col, row);
+          if (expansion) os.rebuildFromLayout(expansion.layout, expansion.shift);
+          const base = expansion?.layout ?? layout;
+          const c = expansion?.col ?? col;
+          const r = expansion?.row ?? row;
+          const floor = { type: editorState.selectedTileType, color: editorState.floorColor };
+          if (editorState.activeTool === EditTool.TILE_PAINT) {
+            applyStrokeEdit(paintTile(base, c, r, floor.type, floor.color));
+          } else {
+            // The stroke's first tile decides whether it adds or removes walls.
+            const wall = { set: editorState.selectedWallSet, color: editorState.wallColor };
+            editorState.wallDragAdding ??= wallStrokeAdds(base, c, r, wall);
+            const adding = editorState.wallDragAdding;
+            applyStrokeEdit(wallStrokeTile(base, c, r, adding, wall, floor));
+          }
+          return;
         }
-        return;
-      }
-
-      // Right-click while in CARPET_PAINT removes carpets from the dragged path.
-      // Reuses the same stroke-based undo machinery as left-click painting so a
-      // single click-drag-release becomes one undo entry, not many.
-      if (editorState.activeTool === EditTool.CARPET_PAINT) {
-        if (!layout.carpetTiles || layout.carpetTiles[row * layout.cols + col] == null) return;
-        if (editorState.carpetStrokeInitialLayout === null) {
-          editorState.carpetStrokeInitialLayout = layout;
-          editorState.pushUndo(layout);
-          editorState.clearRedo();
+        case EditTool.ERASE:
+          applyStrokeEdit(eraseTile(layout, col, row));
+          return;
+        case EditTool.CARPET_PAINT:
+          applyStrokeEdit(
+            paintCarpet(
+              layout,
+              col,
+              row,
+              editorState.carpetVariant,
+              editorState.carpetColor,
+              editorState.carpetAccentColor,
+            ),
+          );
+          return;
+        case EditTool.FURNITURE_PLACE: {
+          const placing = editorState.placing;
+          if (!placing) return;
+          applyEdit(
+            placeNewFurniture(layout, placing.type, col, row, editorState.placementColor()),
+          );
+          return;
         }
-        const newLayout = eraseCarpet(layout, col, row);
-        if (newLayout !== layout) {
-          editorState.isDirty = true;
-          setIsDirty(true);
-          os.rebuildFromLayout(newLayout);
-          saveLayout(newLayout);
-          setEditorTick((n) => n + 1);
+        case EditTool.FURNITURE_PICK: {
+          const hit = furnitureAt(layout, col, row);
+          if (hit) {
+            editorState.pickUpCopy(hit);
+            editorState.activeTool = EditTool.FURNITURE_PLACE;
+          }
+          bumpTick();
+          return;
         }
-        return;
-      }
-
-      const idx = row * layout.cols + col;
-      // Only erase non-VOID tiles
-      if (layout.tiles[idx] === TileType.VOID) return;
-      const newLayout = paintTile(layout, col, row, TileType.VOID);
-      if (newLayout !== layout) {
-        applyEdit(newLayout);
+        case EditTool.COLOR_PICK:
+          colorActions.pickColorAt(col, row);
+          return;
+        case EditTool.EYEDROPPER: {
+          const idx = row * layout.cols + col;
+          const tile = layout.tiles[idx];
+          const color = layout.tileColors?.[idx];
+          if (tile === TileType.WALL) {
+            // Pick the wall's set and colour and switch to the wall tool
+            takeWallBrush(editorState, layout, idx);
+            editorState.activeTool = EditTool.WALL_PAINT;
+          } else if (tile !== undefined && tile !== TileType.VOID) {
+            editorState.selectedTileType = tile;
+            if (color) editorState.floorColor = { ...color };
+            editorState.activeTool = EditTool.TILE_PAINT;
+          }
+          bumpTick();
+          return;
+        }
+        case EditTool.WALL_PICK: {
+          // The wall panel's Copy: a wall's set and colour become the brush.
+          const idx = row * layout.cols + col;
+          if (layout.tiles[idx] !== TileType.WALL) return;
+          takeWallBrush(editorState, layout, idx);
+          editorState.activeTool = EditTool.WALL_PAINT;
+          bumpTick();
+          return;
+        }
+        case EditTool.FLOOR_SECTION:
+        case EditTool.WALL_SECTION: {
+          // Pick the section under the click (Shift: add it, or drop it when
+          // it's picked already). The brush takes a fresh pick's look, so the
+          // sliders start from the colour it has.
+          const kind = sectionKindOf(editorState.activeTool)!;
+          const picked = editorState.pickSection(layout, col, row, kind, opts?.additive ?? false);
+          if (!picked) return;
+          if (picked === 'fresh') takeBrushFrom(layout, row * layout.cols + col);
+          bumpTick();
+          return;
+        }
+        case EditTool.AREA_PAINT: {
+          // The first tile of a drag decides whether the stroke paints (default)
+          // or erases (when that tile already had this label). Each tile is its
+          // own undo entry — area painting is deliberate and low-velocity.
+          const label = editorState.selectedAreaLabel;
+          if (!label || !isFloorTile(layout, col, row)) return;
+          editorState.areaDragErasing ??= areaStrokeErases(layout, col, row, label);
+          applyEdit(
+            editorState.areaDragErasing
+              ? eraseArea(layout, col, row)
+              : paintArea(layout, col, row, label),
+          );
+          return;
+        }
+        case EditTool.CARPET_PICK: {
+          const tile = isFloorTile(layout, col, row)
+            ? layout.carpetTiles?.[row * layout.cols + col]
+            : null;
+          if (!tile) return;
+          editorState.carpetVariant = tile.variant;
+          setCarpetVariantState(tile.variant);
+          if (tile.color) {
+            const next = { ...tile.color };
+            editorState.carpetColor = next;
+            setCarpetColorState(next);
+          }
+          if (tile.accentColor) {
+            const next = { ...tile.accentColor };
+            editorState.carpetAccentColor = next;
+            setCarpetAccentColorState(next);
+          }
+          editorState.activeTool = EditTool.CARPET_PAINT;
+          bumpTick();
+          return;
+        }
       }
     },
-    [getOfficeState, editorState, applyEdit, saveLayout],
+    [
+      getOfficeState,
+      editorState,
+      applyEdit,
+      applyStrokeEdit,
+      maybeExpand,
+      colorActions,
+      bumpTick,
+      takeBrushFrom,
+    ],
+  );
+
+  /**
+   * Right-click / right-drag on (col,row): erase with the active tool's own
+   * meaning — area and carpet tools clear their layer, everything else erases
+   * the tile and the furniture it crosses.
+   */
+  const handleEditorEraseAction = useCallback(
+    (col: number, row: number) => {
+      const layout = getOfficeState().getLayout();
+      if (col < 0 || col >= layout.cols || row < 0 || row >= layout.rows) return;
+      switch (editorState.activeTool) {
+        case EditTool.AREA_PAINT:
+          // Clears whatever area is on the tile, regardless of the selected label.
+          // Per-tile undo, matching left-click area paint.
+          applyEdit(eraseArea(layout, col, row));
+          return;
+        case EditTool.CARPET_PAINT:
+          applyStrokeEdit(eraseCarpet(layout, col, row));
+          return;
+        default:
+          applyStrokeEdit(eraseTile(layout, col, row));
+      }
+    },
+    [getOfficeState, editorState, applyEdit, applyStrokeEdit],
   );
 
   return {
@@ -927,15 +874,15 @@ export function useEditorActions(
     saveTimerRef,
     setLastSavedLayout,
     markClean,
-    handleOpenClaude,
     handleToggleEditMode,
     handleToolChange,
     handleTileTypeChange,
     handleFloorColorChange,
     handleWallColorChange,
     handleWallSetChange,
-    handleSelectedFurnitureColorChange,
-    handlePickedFurnitureColorChange,
+    handleSelectedFurnitureColorChange: colorActions.handleSelectedFurnitureColorChange,
+    handlePickedFurnitureColorChange: colorActions.handlePickedFurnitureColorChange,
+    handleColorPickToggle: colorActions.handleColorPickToggle,
     handleFurnitureTypeChange,
     handleDeleteSelected,
     handleRotateSelected,
@@ -948,7 +895,7 @@ export function useEditorActions(
     handleEditorTileAction,
     handleEditorEraseAction,
     handleEditorSelectionChange,
-    handleDragMove,
+    handleDrop,
     handlePetToggle,
     carpetVariant,
     carpetColor,

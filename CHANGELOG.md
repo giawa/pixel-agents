@@ -1,5 +1,127 @@
 # Changelog
 
+## v1.7.0
+
+### Features
+
+- **Pixel Office MCP** ([#479](https://github.com/pixel-agents-hq/pixel-agents/pull/479), [#480](https://github.com/pixel-agents-hq/pixel-agents/pull/480), [#481](https://github.com/pixel-agents-hq/pixel-agents/pull/481), [#482](https://github.com/pixel-agents-hq/pixel-agents/pull/482)) — The agents you launch from the office can now see it and act on it, once you say yes in the Intro or Settings. They list who is working and on what, read and rearrange the layout (and take a picture of it to check their work), launch helpers into other Directories, read each other's terminals and message them, walk over to visit, design characters and set up Directories. You watch it happen: a layout edit builds outward from where the agent stands, and a messenger walks to its recipient. Nothing is installed: each launch gets `--mcp-config` with a key made for that agent alone, and agents started outside the office never get it. Agents' layout and character edits have an **Undo <agent>'s edit** button and wait while you have unsaved changes.
+- **Tool groups** ([#502](https://github.com/pixel-agents-hq/pixel-agents/pull/502)) — **Settings → Pixel Office MCP** sets each group of tools (layout, characters, agents, Directories, shells, help) to off, read-only or full, and any single tool by hand inside its group. An older read-only switch reads as every group at read-only.
+- **A hands-on tutorial** ([#483](https://github.com/pixel-agents-hq/pixel-agents/pull/483)) — At the end of the Intro, the greeter can become a real Claude Code session, the Guide, that sits down and shows you around: create a character, add a Directory, put an agent to work, make the office yours. A checklist tracks the four steps, each ticked when the office sees it happen; **Skip** and **Quit** are always there.
+- **Messages between agents** — A message one agent sends another opens in a dialog at the office's foot, with the sender's face and name and the recipients as mentions, as the sender reaches its recipient. Messages sent with Claude Code's own SendMessage show the same way, and an agent launched by another appears as its launcher reaches its seat.
+- **Worktrees** ([#477](https://github.com/pixel-agents-hq/pixel-agents/pull/477)) — A git Directory can launch an agent into a new Worktree: a checkout on a branch of its own, named and started from the branch you pick. When the agent leaves, a clean Worktree is removed, one with commits is parked with its branch kept, and one with uncommitted changes asks you to save, keep or discard. Each Directory lists its Worktrees with their state, size, files and commits, to resume or remove; worktrees Claude Code made itself are listed too. An agent that moves into or out of a worktree mid-session is followed.
+- **PCs open a shell** ([#484](https://github.com/pixel-agents-hq/pixel-agents/pull/484)) — Click a free PC to open a terminal on the host in its Area's Directory: a lit PC and a card of its own, in the browser or as a VS Code terminal. Furniture can now declare how it reacts (a label, a panel, states) in its manifest's `interactive` block, so an external piece can do the same; hovering one shows its label ("Free", "Byte works here", "Shell in api").
+- **Sign in from the Intro, now a dialog box** ([#486](https://github.com/pixel-agents-hq/pixel-agents/pull/486), [#488](https://github.com/pixel-agents-hq/pixel-agents/pull/488)) — The Intro is a game-style dialog box along the office's foot, with the greeter's face on its border. If Claude Code is installed but signed out, a sign-in step comes first; on a remote office you paste the code the sign-in page ends on. Usage bars, live updates and the Pixel Office MCP are asked on one step. **Settings → Help** replays the Intro or the tutorial.
+- **Walls like floors** ([#476](https://github.com/pixel-agents-hq/pixel-agents/pull/476)) — Eight new wall sets (brick, wood planks, stone, wainscot, office panel, glass partition, half panel, cubicle), painted with a set and a colour per tile like floors, with a Copy tool to pick one up off a wall.
+- **Select many at once** ([#475](https://github.com/pixel-agents-hq/pixel-agents/pull/475)) — Pick a whole floor or wall section to restyle it live, and select several furniture items with Shift+click or a box drag to recolour, turn, toggle, delete, move or copy them together.
+- **Send files to a terminal** ([#474](https://github.com/pixel-agents-hq/pixel-agents/pull/474), [#489](https://github.com/pixel-agents-hq/pixel-agents/pull/489)) — Drop a file on an agent's terminal, attach it on a phone, or paste a screenshot or copied files: it is saved on the host and its path typed in. **Settings → Save Sent Files To** picks the folder; the office's own uploads folder is cleaned after 7 days.
+- **Paths in the terminal** — A file or folder path an agent prints is a link that shows it in Finder or Explorer, when the office is open on the host itself.
+- **A Settings window** ([#500](https://github.com/pixel-agents-hq/pixel-agents/pull/500), [#501](https://github.com/pixel-agents-hq/pixel-agents/pull/501)) — Settings is a window of categories: General, Sound, Agents, Agent Labels, Claude Code, Pixel Office MCP, External assets, Help and About. Agents launch in a permission mode of ask, auto or skip; the chime has a volume and a switch per moment; and the agent label's statuses, parts, size and opacity are settings, previewed live.
+- **External assets, one at a time** ([#503](https://github.com/pixel-agents-hq/pixel-agents/pull/503)) — Link a single furniture folder or image beside whole packs, or import one from the device you are on (the office keeps its own copy, so it works from a phone). Settings lists what each one gave and what is wrong with it.
+- **Agents pick up after a dropped connection** — When Claude Code's response breaks off with "Connection lost mid-response", the standalone office types `continue` into the agent after 30 s of quiet, at most 3 times in a row.
+- **`--trust-directories`** ([#486](https://github.com/pixel-agents-hq/pixel-agents/pull/486)) — A `pixel-agents` flag for a machine whose folders are all yours (a remote server): it answers Claude Code's "do you trust this folder?" for the agents the office launches.
+
+### Changes
+
+- **One bar per reported limit** ([#487](https://github.com/pixel-agents-hq/pixel-agents/pull/487)) — The usage bars draw the windows your plan reports: a weekly bar alone on a plan with no 5-hour limit, none for an account without plan limits, and nothing until the first report.
+- **A PC is its agent's between turns** ([#489](https://github.com/pixel-agents-hq/pixel-agents/pull/489)) — An idle agent's PC reads "Byte works here", not "Free"; with an agent selected, clicking a PC seats it at that PC's chair. A Directory added from the host (the start directory, a workspace folder) can now have default characters.
+- **Waiting for input wears no bubble** ([#501](https://github.com/pixel-agents-hq/pixel-agents/pull/501)) — Claude Code's idle notice follows every turn left unanswered for a minute, so the "…" no longer stands over every agent that simply finished; a real question still arrives as a permission request.
+- **The default cast is renamed** ([#483](https://github.com/pixel-agents-hq/pixel-agents/pull/483)) — Byte, Nova, Pip, Echo, Dot and Volt; the default office has two Areas, Studio and Lounge.
+- **The conversation sidebar starts shut** ([#489](https://github.com/pixel-agents-hq/pixel-agents/pull/489)) and remembers how you left it; an empty history says how to add a Directory.
+- **The pixel font loads fast** ([#485](https://github.com/pixel-agents-hq/pixel-agents/pull/485)) — 71 KB instead of 1 MB, kept by the browser, and text no longer flashes in the system font.
+- **Furniture authors**: seats pair only with furniture that declares `agentUse: "workstation"`, no longer with anything in `electronics`. An external laptop or monitor with on/off art needs the block to pair again; [docs/external-assets.md](docs/external-assets.md) says what to add.
+- **Outside clients**: `setHooksInfoShown` and `settingsLoaded.hooksInfoShown` are removed from the protocol ([#483](https://github.com/pixel-agents-hq/pixel-agents/pull/483)).
+
+### Fixes
+
+- **A `/resume` typed in a launched terminal is followed** ([#490](https://github.com/pixel-agents-hq/pixel-agents/pull/490)), in standalone too, and **a broken state file is never saved over**: the office starts empty and leaves the file for you to repair.
+- **Agents' status is right more often** ([#490](https://github.com/pixel-agents-hq/pixel-agents/pull/490)): a compaction, a local command or a notice no longer marks an idle agent active, an Esc interrupt ends the turn, and an office reloaded during a question no longer shows a stale permission request.
+- **Launching on Windows** ([#490](https://github.com/pixel-agents-hq/pixel-agents/pull/490)) — the launch command is looked up over `PATH` and `PATHEXT`, so `claude.exe` and npm's `claude.cmd` are found.
+- **VS Code's terminal listeners** are registered once, instead of once more each time the panel is shown ([#490](https://github.com/pixel-agents-hq/pixel-agents/pull/490)).
+- **External assets** ([#503](https://github.com/pixel-agents-hq/pixel-agents/pull/503)): a load never runs between a change's steps, and two loose pets with the same file name are both kept.
+
+### Maintenance
+
+- The layout and character models live in `core/`, shared by the office and the server ([#478](https://github.com/pixel-agents-hq/pixel-agents/pull/478)); the settings, label facts, Intro steps and launch rules each have one owner ([#504](https://github.com/pixel-agents-hq/pixel-agents/pull/504)).
+- Every recursive delete in the tests goes through a guard, enforced by a lint rule, and `e2e/` is linted ([#490](https://github.com/pixel-agents-hq/pixel-agents/pull/490)).
+- Server tests put a stub `claude` first on `PATH`, so no test can start the real CLI ([#474](https://github.com/pixel-agents-hq/pixel-agents/pull/474)).
+- New ADRs: the MCP injected per launch (0003), the tutorial as a real agent (0004), the furniture contract (0005).
+
+### Contributors
+
+Thank you to the contributors who made this release possible:
+
+- [@pablodelucca](https://github.com/pablodelucca) — The Pixel Office MCP, the tutorial, Worktrees, PC shells, the Intro's dialog box and sign-in, walls and selections, the Settings window, and the rest of the release
+
+## v1.6.0
+
+### Features
+
+- **Characters** ([#449](https://github.com/pixel-agents-hq/pixel-agents/pull/449)) — Agents are now drawn from a cast you design. The new **Characters** view dresses each character from a wardrobe (body, hair, eyes, clothes, accessories), with colour pickers and colourways, a pixel editor for touch-ups, and custom items you save from it. It edits a draft with undo and redo and an explicit **Save**, and exports a character as a PNG or a config, or the whole roster as a zip. The cast lives in `~/.pixel-agents/characters.json`, shared by VS Code and the browser.
+- **Launch as a character** ([#450](https://github.com/pixel-agents-hq/pixel-agents/pull/450)) — The arrow beside **+** opens the roster: pick a character, then a Directory, and the new agent wears it. A second copy of a character gets the next clothes colour. Each Directory can also list default characters for its launches, in priority or random order.
+- **Recent conversations** ([#451](https://github.com/pixel-agents-hq/pixel-agents/pull/451)) — The standalone office lists each Directory's recent Claude Code conversations, titled the way Claude Code titles them, in a left sidebar (desktop) or a slide-in menu (phone). Click one to resume it with the character and seat it had. "Show 5 more" and a title search reach older ones.
+- **Usage bars** ([#448](https://github.com/pixel-agents-hq/pixel-agents/pull/448)) — A weekly and a 5-hour bar in the office's corner show how much of your Claude Code plan is left, with reset times on hover. Turn them on in **Settings → Usage Bars**: after a confirmation, Pixel Agents wraps your Claude Code status line (your own keeps printing unchanged) to read the limits, and turning them off restores it byte for byte.
+- **Context health bars** ([#448](https://github.com/pixel-agents-hq/pixel-agents/pull/448)) — Every agent's context shows as a health bar on its character and its card: full after a launch or `/clear`, draining as the context fills.
+- **A livelier office** ([#452](https://github.com/pixel-agents-hq/pixel-agents/pull/452)) — Characters blink, and an idle agent back from a walk rests in its chair instead of typing at nothing. A loading screen shows a lamp-lit corner of the office while it loads.
+- **Office radio** ([#452](https://github.com/pixel-agents-hq/pixel-agents/pull/452)) — Procedural 8-bit background music in the office's corner: moods, volume, and song codes (`TOWN-5-8F3A21C0`) that replay a tune anywhere. It never plays until you press play, and **Settings → Music Player** hides it.
+- **Pixel UI** ([#447](https://github.com/pixel-agents-hq/pixel-agents/pull/447)) — Icons are 8×8 pixel art and numbers use a pixel font, crisp at any browser zoom. Desktop and phone show the same agent cards in one order: reorder them on one device and every open office follows.
+- **Terminal** ([#445](https://github.com/pixel-agents-hq/pixel-agents/pull/445), [#447](https://github.com/pixel-agents-hq/pixel-agents/pull/447)) — A URL or path that Claude Code broke across rows opens and copies whole. On a phone: long-press the input area to paste, a Tab key, a forward-delete key, and an arrow-key trackpad on the key bar.
+
+### Changes
+
+- **Bundled character sprites are gone** ([#449](https://github.com/pixel-agents-hq/pixel-agents/pull/449)) — The six characters are now profiles you can edit. External `char_N.png` sheets from an asset directory still load after them.
+- **Repeats change clothes, not hue** ([#449](https://github.com/pixel-agents-hq/pixel-agents/pull/449)) — When two agents wear the same character, the copy is told apart by its clothes colour instead of a hue shift over the whole sprite. A new agent picks among the characters with the fewest copies in the office.
+- **One PC per seat** ([#447](https://github.com/pixel-agents-hq/pixel-agents/pull/447)) — Each seat pairs with the one computer facing it, and only that screen turns on while its agent types. Sub-agents stay by their lead's seat instead of trailing it around.
+- **Settings in the sidebar** ([#451](https://github.com/pixel-agents-hq/pixel-agents/pull/451)) — Where the conversation sidebar exists (standalone), **Settings** sits at its foot instead of in the toolbar.
+- **Usage Bars on Windows** ([#465](https://github.com/pixel-agents-hq/pixel-agents/pull/465)) — A custom status line is not wrapped on Windows yet (the wrapper would run it in `cmd.exe`); Usage Bars connect there only when you have no status line of your own.
+
+### Fixes
+
+- **Agents survive resume, restart and reconnect** ([#446](https://github.com/pixel-agents-hq/pixel-agents/pull/446)) — A resumed or restarted agent keeps only the background agents that are really still running; a background agent that pauses on its own background work is no longer treated as finished; one revived with SendMessage shows up again. A browser that reconnects (a phone waking up) resyncs the whole office, so finished sub-agents no longer linger and a stale browser can't reshuffle characters for everyone.
+- **Reconnects keep what agents are doing** ([#465](https://github.com/pixel-agents-hq/pixel-agents/pull/465)) — A permission bubble and a turn in progress between two tools both survive a reload or reconnect.
+- **Launches don't inherit the office's Claude Code session** ([#445](https://github.com/pixel-agents-hq/pixel-agents/pull/445)) — An agent launched from an office that itself runs inside Claude Code no longer picks up its session markers, which made it save no transcript.
+- **Symlinked Directories** ([#446](https://github.com/pixel-agents-hq/pixel-agents/pull/446)) — Agents launched through a symlinked path are tracked, and found again after a restart.
+- **Roster and cast edits from two offices** ([#465](https://github.com/pixel-agents-hq/pixel-agents/pull/465)) — A roster pick stays on its character when another office edits the cast, and a save that replaces every character renumbers agents, Directory defaults and conversation looks.
+- **The radio never covers the toolbar** ([#465](https://github.com/pixel-agents-hq/pixel-agents/pull/465)) — In a narrow office it gives up its visualizer, then the tune's name, instead of sitting on the toolbar's buttons.
+- Terminal links keep a trailing space a soft-wrapped row ends on, and a wrapped URL after an emoji or an accented letter ([#465](https://github.com/pixel-agents-hq/pixel-agents/pull/465)); a teammate sharing its lead's session no longer takes over the lead's conversation ([#465](https://github.com/pixel-agents-hq/pixel-agents/pull/465)); cast saves in VS Code reach browsers on its embedded server ([#465](https://github.com/pixel-agents-hq/pixel-agents/pull/465)).
+
+### Maintenance
+
+- `npm audit fix`, the unused root `@types/ws` dropped, and knip entries for the PTY host and the status line bridge ([#452](https://github.com/pixel-agents-hq/pixel-agents/pull/452)).
+- `pixel-agents --pty-host` (development only) keeps agents' terminals in a separate process, so a server restart leaves them running ([#445](https://github.com/pixel-agents-hq/pixel-agents/pull/445)).
+
+### Contributors
+
+Thank you to the contributors who made this release possible:
+
+- [@pablodelucca](https://github.com/pablodelucca) — Characters, roster launch, recent conversations, usage bars, the office radio, and the lifecycle fixes
+- [@florintimbuc](https://github.com/florintimbuc) — Review of the whole release and its review fixes ([#465](https://github.com/pixel-agents-hq/pixel-agents/pull/465))
+
+## v1.5.0
+
+### Features
+
+- **Embedded terminal in the browser** ([#347](https://github.com/pixel-agents-hq/pixel-agents/pull/347)) — `npx pixel-agents` is now a full surface: **+ Agent** launches Claude Code in a server-side terminal that streams into a drawer beside the office, so you can launch, watch, type into and close agents without VS Code. Terminals outlive the page, so a reload reattaches to the running session with its current screen. Pass `--no-terminal` to keep the office watch-only.
+- **Mobile web app** ([#404](https://github.com/pixel-agents-hq/pixel-agents/pull/404)) — On a phone the standalone office becomes a home-screen web app: office and terminal as two pages you swipe between, a bar of agent cards, touch gestures on the office, touch scrolling and long-press selection in the terminal, and an accessory key bar above the keyboard (esc, shift+tab, paste, a trackpad key).
+- **Agent cards in VS Code** ([#404](https://github.com/pixel-agents-hq/pixel-agents/pull/404)) — Every agent gets a mug shot and status dot along the office's right edge; clicking one raises its terminal and selects the character.
+- **Directories** ([#405](https://github.com/pixel-agents-hq/pixel-agents/pull/405)) — **+ Agent** opens a drawer of Directories to launch into, on both hosts: your workspace folders (or the directory the CLI started in) plus your own, each with a name, a path and optionally the Areas its agents should sit in. Paths are suggested from your past Claude Code sessions. The host's own Directories are listed only when **Show Workspace Folders** (VS Code) or **Show Start Directory** (standalone) is on in Settings; both are off by default.
+- **Layout editor upgrades** ([#426](https://github.com/pixel-agents-hq/pixel-agents/pull/426)) — Alt+drag drops a copy; desks carry the items standing on them when moved, rotated or copied; Erase removes furniture it passes over; each floor, wall or erase stroke is one undo step; the colour sliders gain an eyedropper, and selecting a placed item opens its colours directly.
+
+### Changes
+
+- **Skip permissions is a setting** ([#405](https://github.com/pixel-agents-hq/pixel-agents/pull/405)) — Launching with `--dangerously-skip-permissions` is no longer chosen per launch: a **Settings** toggle (off by default) applies it to every launch, including auto-spawned agents.
+- **Standalone access token** ([#347](https://github.com/pixel-agents-hq/pixel-agents/pull/347)) — The standalone URL carries a `?token=` that is now kept across restarts in `~/.pixel-agents/standalone-token`, so bookmarks and home-screen apps keep working. Launching, terminals and hook installs need it; a browser without it can only watch. Treat the URL as a secret. `--rotate-token` replaces it, and `--allowed-host` admits a reverse proxy's hostname (such as Tailscale Serve).
+- Agents restored from v1.4.x keep their labels and Area assignments.
+
+### Maintenance
+
+- `@vscode/test-electron` 3.1 so the VS Code e2e tests launch the renamed macOS binary ([#428](https://github.com/pixel-agents-hq/pixel-agents/pull/428)).
+
+### Contributors
+
+Thank you to the contributors who made this release possible:
+
+- [@pablodelucca](https://github.com/pablodelucca) — Embedded terminal, mobile web app, agent cards, Directories, and layout editor upgrades
+
 ## v1.4.1
 
 ### Features

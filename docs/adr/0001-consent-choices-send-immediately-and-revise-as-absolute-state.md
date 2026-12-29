@@ -6,6 +6,22 @@ sends its `hooksConsentResponse` the moment it happens (no deferred commit on "L
 Go"), and the server therefore reads every choice as a statement of the state the user
 wants _now_, against everything an earlier answer left behind.
 
+**Amended (the choices step):** the Intro now asks on one step with a box per thing to
+turn on (usage bars, the hooks, the Pixel Office MCP), all off to start, each one line with
+its full terms behind "Read more". Continue sends the boxes' answers at once: the hooks box
+ticked is `install`, left off is `never` (so the Intro does not return on every open; Settings
+turns them on later). The box starting off is what keeps "Read more" honest: nothing is
+written unless the user ticks it. `notNow` is still a valid answer on the wire (and the
+revision rules below still hold for it), but the Intro no longer offers it; the close x
+is the way to answer nothing.
+
+**Amended (2026-12-08, Live updates ticked):** on a first run the Live updates box now
+starts ticked, the leftmost card, at Pablo's request: Continue installs the hooks unless the
+user unticks it. The card, its line and its "Read more" are on screen before Continue, and
+the answer stays revisable (Back, then Settings), so an install is still a choice made on
+that screen, not a silent write. The usage bars and the Pixel Office MCP still start off, and
+a replay (Settings → Replay the Intro) still starts from what is on.
+
 Everything below is keyed by `HookProvider.id`. Consent is per-human per-provider
 (`hooksConsent` / `hooksEnabled` maps at the top level of `config.json`), every
 consent-bearing wire message carries a `providerId` the client only ever echoes, and

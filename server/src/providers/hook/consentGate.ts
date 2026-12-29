@@ -5,8 +5,13 @@
  * side of it. The full rule, with its rejected alternatives, is docs/adr/0001.
  */
 
-import type { HooksConsentRequest } from '../../../../core/src/messages.js';
+import type {
+  HooksConsentRequest,
+  HooksStatus,
+  ServerMessage,
+} from '../../../../core/src/messages.js';
 import type { HookProvider } from '../../../../core/src/provider.js';
+import { getOfficeMcpConsent } from '../../configPersistence.js';
 
 /** Inputs to the ask-or-not decision, as each surface already knows them. */
 export interface ConsentGateState {
@@ -24,6 +29,17 @@ export interface ConsentGateState {
    *  server token. Showing the dialog to a client whose answer would be
    *  ignored is a lie, so it gates the ASK and not just the response. */
   privileged: boolean;
+  /** Has someone used this office before (returningToOffice)? Carried on the ask, so the Intro greets them again
+   *  rather than introducing itself. */
+  returning: boolean;
+}
+
+/**
+ * Whether the person asked has used the office before, by what an earlier Intro or Settings left: the usage bars on,
+ * or the Pixel Office MCP answered. (Hooks answered or installed never reach the ask at all: hooksConsentRequest.)
+ */
+export function returningToOffice(provider: Pick<HookProvider, 'usageBridge'>): boolean {
+  return provider.usageBridge?.isInstalled() === true || getOfficeMcpConsent() !== 'unanswered';
 }
 
 /**
@@ -34,13 +50,52 @@ export interface ConsentGateState {
  */
 export function hooksConsentRequest(
   state: ConsentGateState,
-  provider: Pick<HookProvider, 'id' | 'consentDisclosure'>,
+  provider: Pick<HookProvider, 'id' | 'consentDisclosure' | 'isCliInstalled'>,
 ): HooksConsentRequest | null {
   if (state.installed || state.consentAnswered || !state.hooksEnabled || !state.privileged) {
     return null;
   }
+  return { ...replayedConsentRequest(provider), ...(state.returning ? { returning: true } : {}) };
+}
+
+/** The same ask, unconditionally: Settings → Replay the Intro (`replayIntro`, privileged only), where the user asks
+ *  to be asked again. Every answer is an absolute state (below), so re-asking whatever is on disk is safe. */
+export function replayedConsentRequest(
+  provider: Pick<HookProvider, 'id' | 'consentDisclosure' | 'isCliInstalled'>,
+): HooksConsentRequest {
+  const { headline, summary = headline, disclosure } = provider.consentDisclosure();
+  return {
+    type: 'hooksConsentRequest',
+    providerId: provider.id,
+    headline,
+    summary,
+    disclosure,
+    cliInstalled: provider.isCliInstalled?.() ?? true,
+  };
+}
+
+/**
+ * Settings → Replay the Intro (`replayIntro`): the Intro's asks again, to `send` alone, in the handshake's order (every
+ * hook provider's ask, then the MCP's where offered). Both surfaces answer it with this; the answers are the usual ones.
+ */
+export function replayIntroAsks(
+  providers: readonly Pick<HookProvider, 'id' | 'consentDisclosure' | 'isCliInstalled'>[],
+  officeMcp: { replayAsk(send: (message: ServerMessage) => void): void } | undefined,
+  send: (message: Record<string, unknown>) => void,
+): void {
+  for (const provider of providers) send({ ...replayedConsentRequest(provider) });
+  officeMcp?.replayAsk((m) => send({ ...m }));
+}
+
+/** The `hooksStatus` for one provider: its install state, and its own consent copy for the Settings switch, which
+ *  offers it behind its Read more (an office past its Intro has no ask to read the terms from). Every
+ *  site on both surfaces builds it here, so the terms can never differ by path. */
+export function hooksStatusMessage(
+  provider: Pick<HookProvider, 'id' | 'consentDisclosure'>,
+  installed: boolean,
+): HooksStatus {
   const { headline, disclosure } = provider.consentDisclosure();
-  return { type: 'hooksConsentRequest', providerId: provider.id, headline, disclosure };
+  return { type: 'hooksStatus', providerId: provider.id, installed, headline, disclosure };
 }
 
 /** What the server should DO about an answer. The Intro lets the user walk BACK from the closing step and re-answer,

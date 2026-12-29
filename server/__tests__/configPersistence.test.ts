@@ -8,14 +8,24 @@ import {
   clearHooksEnabled,
   getHooksConsent,
   getHooksEnabled,
+  getOfficeMcpTools,
   grantHooksConsent,
   parseAreaMappings,
+  parseUserDirectories,
   readConfig,
   recordHooksDecline,
   resetHooksConfig,
   setHooksEnabled,
+  updateOfficeMcpTools,
   writeConfig,
 } from '../src/configPersistence.js';
+import {
+  everyGroupAt,
+  type GroupedTool,
+  withHandSwitch,
+  withLevels,
+} from '../src/mcp/toolGroups.js';
+import { removeTempDir } from './helpers/removeTempDir.js';
 
 describe('configPersistence: areas', () => {
   let tempHome: string;
@@ -33,7 +43,7 @@ describe('configPersistence: areas', () => {
     } else {
       process.env.HOME = originalHome;
     }
-    fs.rmSync(tempHome, { recursive: true, force: true });
+    removeTempDir(tempHome);
   });
 
   // ── parseAreaMappings ────────────────────────────────────────
@@ -88,7 +98,7 @@ describe('configPersistence: areas', () => {
       });
     });
 
-    it('preserves empty arrays as a deliberate "folder has no preferred area" signal', () => {
+    it('preserves empty arrays as a deliberate "directory has no preferred area" signal', () => {
       const input = { frontend: [] };
       expect(parseAreaMappings(input)).toEqual({ frontend: [] });
     });
@@ -200,20 +210,12 @@ describe('configPersistence: areas', () => {
       recordHooksDecline('other');
       setHooksEnabled('claude', false); // a persisted "off" must not survive uninstall,
       setHooksEnabled('other', false); // or the next install never prompts
-      const cfg = readConfig();
-      cfg.vscode.hooksInfoShown = true;
-      cfg.standalone.hooksInfoShown = true;
-      writeConfig(cfg);
-
       resetHooksConfig();
 
       expect(getHooksConsent('claude')).toBe('unanswered');
       expect(getHooksConsent('other')).toBe('unanswered');
       expect(getHooksEnabled('claude')).toBe(true);
       expect(getHooksEnabled('other')).toBe(true);
-      const reset = readConfig();
-      expect(reset.vscode.hooksInfoShown).toBe(false);
-      expect(reset.standalone.hooksInfoShown).toBe(false);
     });
   });
 
@@ -264,6 +266,142 @@ describe('configPersistence: areas', () => {
       expect(cfg.standalone.areaMappings).toEqual({});
     });
 
+    it('defaults the Permission mode to auto, reading an older Skip Permissions flag as skip', () => {
+      expect(readConfig().standalone.permissionMode).toBe('auto');
+
+      const configDir = path.join(tempHome, '.pixel-agents');
+      fs.mkdirSync(configDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(configDir, 'config.json'),
+        JSON.stringify({
+          vscode: { bypassPermissions: 'sure', permissionMode: 'yolo' },
+          standalone: { bypassPermissions: true },
+        }),
+        'utf-8',
+      );
+
+      const cfg = readConfig();
+      // A flag that is not on, beside a mode that is none: the default.
+      expect(cfg.vscode.permissionMode).toBe('auto');
+      expect(cfg.standalone.permissionMode).toBe('skip');
+      expect(cfg.standalone).not.toHaveProperty('bypassPermissions');
+    });
+
+    describe('the stored sound setting', () => {
+      const writeSound = (sound: unknown) => {
+        const configDir = path.join(tempHome, '.pixel-agents');
+        fs.mkdirSync(configDir, { recursive: true });
+        fs.writeFileSync(
+          path.join(configDir, 'config.json'),
+          JSON.stringify({ vscode: {}, standalone: { sound } }),
+          'utf-8',
+        );
+      };
+      const DEFAULTS = {
+        volume: 50,
+        turnDone: true,
+        waitingForInput: true,
+        permissionRequest: true,
+      };
+
+      it('keeps the fields it has when one is missing, the missing one at its default', () => {
+        writeSound({ volume: 20, turnDone: false, waitingForInput: false });
+        expect(readConfig().standalone.sound).toEqual({
+          volume: 20,
+          turnDone: false,
+          waitingForInput: false,
+          permissionRequest: true,
+        });
+      });
+
+      it('ignores a field it does not know, keeping the rest', () => {
+        writeSound({
+          volume: 20,
+          turnDone: false,
+          waitingForInput: true,
+          permissionRequest: false,
+          loud: true,
+        });
+        expect(readConfig().standalone.sound).toEqual({
+          volume: 20,
+          turnDone: false,
+          waitingForInput: true,
+          permissionRequest: false,
+        });
+      });
+
+      it.each([
+        ['a volume past the scale', { volume: 101 }, { volume: 50 }],
+        ['a fractional volume', { volume: 12.5 }, { volume: 50 }],
+        ['a moment that is not a boolean', { turnDone: 'yes' }, { turnDone: true }],
+      ])('reads %s as that field at its default, the others kept', (_what, bad, fallback) => {
+        const stored = {
+          volume: 20,
+          turnDone: false,
+          waitingForInput: false,
+          permissionRequest: false,
+        };
+        writeSound({ ...stored, ...bad });
+        expect(readConfig().standalone.sound).toEqual({ ...stored, ...fallback });
+      });
+
+      it('reads a setting that is not an object as the defaults', () => {
+        writeSound(70);
+        expect(readConfig().standalone.sound).toEqual(DEFAULTS);
+      });
+    });
+
+    it('defaults the Directory tier to an empty list', () => {
+      const cfg = readConfig();
+      expect(cfg.directories).toEqual([]);
+    });
+
+    it('round-trips user-defined Directories (shared, not per-namespace)', () => {
+      const cfg = readConfig();
+      cfg.directories = [
+        { name: 'Frontend', path: '/tmp/frontend' },
+        { name: 'Backend', path: '/tmp/backend' },
+      ];
+      writeConfig(cfg);
+
+      const reloaded = readConfig();
+      expect(reloaded.directories).toEqual([
+        { name: 'Frontend', path: '/tmp/frontend' },
+        { name: 'Backend', path: '/tmp/backend' },
+      ]);
+    });
+
+    it('coerces a hand-edited config.json with malformed Directory entries', () => {
+      const configDir = path.join(tempHome, '.pixel-agents');
+      fs.mkdirSync(configDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(configDir, 'config.json'),
+        JSON.stringify({
+          directories: [
+            { name: 'Good', path: '/tmp/good' },
+            { name: 'Nameless' },
+            { path: '/tmp/pathless-name-missing' },
+            { name: 42, path: '/tmp/bad-name' },
+            'not-an-object',
+            null,
+          ],
+        }),
+        'utf-8',
+      );
+
+      const cfg = readConfig();
+      expect(cfg.directories).toEqual([{ name: 'Good', path: '/tmp/good' }]);
+    });
+
+    it('parseUserDirectories drops anything that is not a named path', () => {
+      expect(parseUserDirectories(null)).toEqual([]);
+      expect(parseUserDirectories({ name: 'x', path: '/tmp' })).toEqual([]);
+      expect(parseUserDirectories([{ name: 'x', path: '' }])).toEqual([]);
+      expect(parseUserDirectories([{ name: 'x', path: '/tmp' }])).toEqual([
+        { name: 'x', path: '/tmp' },
+      ]);
+    });
+
     it('keeps namespaces isolated when only one writes mappings', () => {
       const cfg = readConfig();
       cfg.vscode.areaMappings = { frontend: ['Engineering'] };
@@ -273,5 +411,92 @@ describe('configPersistence: areas', () => {
       expect(reloaded.vscode.areaMappings).toEqual({ frontend: ['Engineering'] });
       expect(reloaded.standalone.areaMappings).toEqual({});
     });
+  });
+});
+
+// A build from before tool groups knows only `officeMcpReadOnly`: while the
+// tool settings offer agents no changing tool, every write says read-only to
+// it too, so rolling the office back never widens what agents may do.
+describe('configPersistence: the read-only shadow for builds before tool groups', () => {
+  let tempHome: string;
+  let originalHome: string | undefined;
+
+  beforeEach(() => {
+    tempHome = fs.mkdtempSync(path.join(os.tmpdir(), 'pxl-config-shadow-'));
+    originalHome = process.env.HOME;
+    process.env.HOME = tempHome;
+  });
+
+  afterEach(() => {
+    if (originalHome === undefined) delete process.env.HOME;
+    else process.env.HOME = originalHome;
+    removeTempDir(tempHome);
+  });
+
+  const configFile = () => path.join(tempHome, '.pixel-agents', 'config.json');
+  const onDisk = (): Record<string, unknown> =>
+    JSON.parse(fs.readFileSync(configFile(), 'utf-8')) as Record<string, unknown>;
+  const editDirectories: GroupedTool = {
+    name: 'edit_directories',
+    group: 'directories',
+    changes: true,
+  };
+  const listDirectories: GroupedTool = {
+    name: 'list_directories',
+    group: 'directories',
+    changes: false,
+  };
+
+  it('is written while every group is read-only', () => {
+    updateOfficeMcpTools((s) => ({ ...s, levels: everyGroupAt('readOnly') }));
+    expect(onDisk().officeMcpReadOnly).toBe(true);
+  });
+
+  it('is written while every group is off', () => {
+    updateOfficeMcpTools((s) => ({ ...s, levels: everyGroupAt('off') }));
+    expect(onDisk().officeMcpReadOnly).toBe(true);
+  });
+
+  it('is gone once one group is raised to full', () => {
+    updateOfficeMcpTools((s) => ({ ...s, levels: everyGroupAt('readOnly') }));
+    updateOfficeMcpTools((s) => withLevels(s, ['layout'], 'full', []));
+    expect(onDisk()).not.toHaveProperty('officeMcpReadOnly');
+  });
+
+  it('is still written once a changing tool is switched on by hand in a read-only group', () => {
+    updateOfficeMcpTools((s) => ({ ...s, levels: everyGroupAt('readOnly') }));
+    updateOfficeMcpTools((s) => withHandSwitch(s, editDirectories, true));
+    expect(onDisk().officeMcpReadOnly).toBe(true);
+  });
+
+  it('is written once a reading tool is switched on by hand in an off group, no group at full', () => {
+    updateOfficeMcpTools((s) => ({ ...s, levels: everyGroupAt('off') }));
+    updateOfficeMcpTools((s) => withHandSwitch(s, listDirectories, true));
+    expect(onDisk().officeMcpReadOnly).toBe(true);
+  });
+
+  it('is absent with nothing stored (every group full), and never held in memory', () => {
+    writeConfig(readConfig());
+    expect(onDisk()).not.toHaveProperty('officeMcpReadOnly');
+    updateOfficeMcpTools((s) => ({ ...s, levels: everyGroupAt('readOnly') }));
+    expect(readConfig()).not.toHaveProperty('officeMcpReadOnly');
+  });
+
+  it('a config holding both keys reads the tool settings and ignores the old switch', () => {
+    fs.mkdirSync(path.dirname(configFile()), { recursive: true });
+    fs.writeFileSync(
+      configFile(),
+      JSON.stringify({ officeMcpReadOnly: true, officeMcpTools: { levels: {}, byHand: {} } }),
+    );
+    expect(getOfficeMcpTools()).toEqual({ levels: {}, byHand: {} });
+  });
+  it('a repeated hand switch writes nothing', () => {
+    updateOfficeMcpTools((s) => ({ ...s, levels: everyGroupAt('off') }));
+    updateOfficeMcpTools((s) => withHandSwitch(s, listDirectories, true));
+    updateOfficeMcpTools((s) => withHandSwitch(s, editDirectories, true));
+    const before = fs.readFileSync(configFile(), 'utf-8');
+    // Re-adding the switch moves it after edit_directories: a write would show.
+    updateOfficeMcpTools((s) => withHandSwitch(s, listDirectories, true));
+    expect(fs.readFileSync(configFile(), 'utf-8')).toBe(before);
   });
 });

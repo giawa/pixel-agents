@@ -1,6 +1,11 @@
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
 import { describe, expect, it } from 'vitest';
 
+import { normalizeProjectPath } from '../../core/src/normalizeProjectPath.js';
 import { claudeProvider } from '../src/providers/hook/claude/claude.js';
+import { removeTempDir } from './helpers/removeTempDir.js';
 
 describe('claudeProvider', () => {
   describe('identity', () => {
@@ -29,6 +34,26 @@ describe('claudeProvider', () => {
     it('has a linked TeamProvider', () => {
       expect(claudeProvider.team).toBeDefined();
       expect(claudeProvider.team?.providerId).toBe('claude');
+    });
+  });
+
+  describe('getSessionDirs', () => {
+    const sessionsOf = (p: string) =>
+      path.join(os.homedir(), '.claude', 'projects', normalizeProjectPath(p));
+
+    it('puts the symlink-resolved path first: the CLI files sessions under it', () => {
+      const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'pxl-dirs-')));
+      const real = path.join(root, 'real');
+      const link = path.join(root, 'link');
+      fs.mkdirSync(real);
+      fs.symlinkSync(real, link);
+      expect(claudeProvider.getSessionDirs?.(link)).toEqual([sessionsOf(real), sessionsOf(link)]);
+      expect(claudeProvider.getSessionDirs?.(real)).toEqual([sessionsOf(real)]);
+    });
+
+    it('keeps a path that does not exist as given', () => {
+      const missing = path.join(os.tmpdir(), 'pxl-no-such-dir', 'x');
+      expect(claudeProvider.getSessionDirs?.(missing)).toEqual([sessionsOf(missing)]);
     });
   });
 
@@ -87,6 +112,31 @@ describe('claudeProvider', () => {
       expect(result?.event.kind).toBe('toolEnd');
     });
 
+    it('PreToolUse and PostToolUse name the same row from tool_use_id', () => {
+      const start = claudeProvider.normalizeHookEvent({
+        hook_event_name: 'PreToolUse',
+        session_id: 'sess-1',
+        tool_name: 'Bash',
+        tool_input: {},
+        tool_use_id: 'toolu_A',
+      });
+      const end = claudeProvider.normalizeHookEvent({
+        hook_event_name: 'PostToolUse',
+        session_id: 'sess-1',
+        tool_use_id: 'toolu_A',
+      });
+      expect(start?.event).toMatchObject({ kind: 'toolStart', toolId: 'hook-toolu_A' });
+      expect(end?.event).toEqual({ kind: 'toolEnd', toolId: 'hook-toolu_A' });
+    });
+
+    it('PostToolUse without tool_use_id falls back to the sentinel', () => {
+      const result = claudeProvider.normalizeHookEvent({
+        hook_event_name: 'PostToolUse',
+        session_id: 'sess-1',
+      });
+      expect(result?.event).toEqual({ kind: 'toolEnd', toolId: 'current' });
+    });
+
     it('normalizes PostToolUseFailure to toolEnd (same as PostToolUse)', () => {
       const result = claudeProvider.normalizeHookEvent({
         hook_event_name: 'PostToolUseFailure',
@@ -135,6 +185,19 @@ describe('claudeProvider', () => {
       expect(result?.event.kind).toBe('subagentEnd');
     });
 
+    it('carries the stopped sub-agent transcript path on subagentEnd', () => {
+      const result = claudeProvider.normalizeHookEvent({
+        hook_event_name: 'SubagentStop',
+        session_id: 'sess-1',
+        agent_id: 'a123',
+        agent_transcript_path: '/p/sess-1/subagents/agent-a123.jsonl',
+      });
+      expect(result?.event).toMatchObject({
+        kind: 'subagentEnd',
+        agentTranscriptPath: '/p/sess-1/subagents/agent-a123.jsonl',
+      });
+    });
+
     it('normalizes PermissionRequest to permissionRequest', () => {
       const result = claudeProvider.normalizeHookEvent({
         hook_event_name: 'PermissionRequest',
@@ -152,16 +215,31 @@ describe('claudeProvider', () => {
       expect(result?.event.kind).toBe('permissionRequest');
     });
 
-    it('normalizes Notification(idle_prompt) to turnEnd with awaitingInput=true', () => {
-      const result = claudeProvider.normalizeHookEvent({
-        hook_event_name: 'Notification',
+    it('ignores Notification(idle_prompt): it follows every finished turn, question or not', () => {
+      expect(
+        claudeProvider.normalizeHookEvent({
+          hook_event_name: 'Notification',
+          session_id: 'sess-1',
+          notification_type: 'idle_prompt',
+        }),
+      ).toBeNull();
+    });
+
+    it("an AskUserQuestion's PermissionRequest is a question; a tool's is not", () => {
+      const ask = claudeProvider.normalizeHookEvent({
+        hook_event_name: 'PermissionRequest',
         session_id: 'sess-1',
-        notification_type: 'idle_prompt',
+        tool_name: 'AskUserQuestion',
+        tool_input: {},
       });
-      expect(result?.event.kind).toBe('turnEnd');
-      if (result?.event.kind === 'turnEnd') {
-        expect(result.event.awaitingInput).toBe(true);
-      }
+      const bash = claudeProvider.normalizeHookEvent({
+        hook_event_name: 'PermissionRequest',
+        session_id: 'sess-1',
+        tool_name: 'Bash',
+        tool_input: { command: 'ls' },
+      });
+      expect(ask?.event).toEqual({ kind: 'permissionRequest', question: true });
+      expect(bash?.event).toEqual({ kind: 'permissionRequest' });
     });
 
     it('returns null for Notification with unknown type', () => {
@@ -234,6 +312,60 @@ describe('claudeProvider', () => {
           subject: 'Code review',
         }),
       ).toBeNull();
+    });
+  });
+
+  describe('worktrees', () => {
+    const convention = claudeProvider.worktrees!;
+
+    it('keeps worktrees in .claude/worktrees', () => {
+      expect(convention.folder).toEqual(['.claude', 'worktrees']);
+    });
+
+    it('names a session dir after its folder, as getSessionDirs files it', () => {
+      const repo = '/Users/me/my_repo.v2';
+      expect(convention.sessionDirName(repo)).toBe(normalizeProjectPath(repo));
+      expect(convention.sessionDirName(repo)).toBe('-Users-me-my-repo-v2');
+    });
+
+    it("reads a worktree's name off its session dir, only for the repo named", () => {
+      const repoDir = convention.sessionDirName('/Users/me/repo');
+      const worktreeDir = convention.sessionDirName('/Users/me/repo/.claude/worktrees/fix_a.b');
+      expect(convention.worktreeOfSessionDir(worktreeDir, repoDir)).toBe('fix-a-b');
+      expect(convention.worktreeOfSessionDir(repoDir, repoDir)).toBeNull();
+      expect(convention.worktreeOfSessionDir(`${repoDir}-src`, repoDir)).toBeNull();
+      expect(convention.worktreeOfSessionDir(worktreeDir, '')).toBeNull();
+    });
+
+    it("reads the pid out of Claude Code's worktree lock reason", () => {
+      expect(convention.lockHolder?.('claude session probe (pid 4242 start 1700000000)')).toBe(
+        4242,
+      );
+    });
+
+    it('names no process for a lock that carries no pid', () => {
+      expect(convention.lockHolder?.('kept by hand')).toBeNull();
+      expect(convention.lockHolder?.('')).toBeNull();
+    });
+
+    it('links the folders worktree.symlinkDirectories lists, user and project scope', () => {
+      const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'pa-symlink-dirs-'));
+      const userSettings = path.join(os.homedir(), '.claude', 'settings.json');
+      const before = fs.existsSync(userSettings) ? fs.readFileSync(userSettings) : null;
+      try {
+        const write = (file: string, dirs: unknown) => {
+          fs.mkdirSync(path.dirname(file), { recursive: true });
+          fs.writeFileSync(file, JSON.stringify({ worktree: { symlinkDirectories: dirs } }));
+        };
+        write(userSettings, ['node_modules']);
+        write(path.join(repo, '.claude', 'settings.json'), ['node_modules', '.venv']);
+        write(path.join(repo, '.claude', 'settings.local.json'), ['vendor', 7]);
+        expect(convention.symlinkDirectories?.(repo)).toEqual(['node_modules', '.venv', 'vendor']);
+      } finally {
+        removeTempDir(repo);
+        if (before) fs.writeFileSync(userSettings, before);
+        else fs.rmSync(userSettings, { force: true });
+      }
     });
   });
 

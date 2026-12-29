@@ -2,7 +2,10 @@ import { EventEmitter } from 'node:events';
 import { appendFileSync } from 'node:fs';
 
 import type { StateAdapter } from '../../core/src/adapter.js';
-import type { AgentState, PersistedAgent } from './types.js';
+import type { AgentStatus } from '../../core/src/messages.js';
+import type { PersistedAgent } from '../../core/src/schemas.js';
+import { toPersistedAgent } from './agentPersistence.js';
+import type { AgentState, AgentStatusReport, AgentTurnStatus } from './types.js';
 
 /**
  * CI / e2e diagnostics: when PIXEL_AGENTS_DEBUG_LOG points to a writable
@@ -35,6 +38,8 @@ export interface StoreEvents {
   agentRemoved: (id: number) => void;
   agentUpdated: (id: number, agent: AgentState, field: string) => void;
   broadcast: (message: Record<string, unknown>) => void;
+  /** Every turn report (setAgentStatus), repeats included. */
+  agentStatus: (id: number, status: AgentTurnStatus) => void;
 }
 
 /**
@@ -138,6 +143,34 @@ export class AgentStateStore {
     this.emitter.emit('broadcast', message);
   }
 
+  // ── Agent status ────────────────────────────────────────────
+
+  /**
+   * The ONE way an agent's turn status changes: recorded on the agent
+   * (`turnStatus`, `isWaiting`, `turnActive`), told to every office (`agentStatus`), and announced to the
+   * server's own followers (the `agentStatus` event: visits end on a turn).
+   * Every signal — hooks, transcript heuristics, timers — reports through here.
+   */
+  setAgentStatus(id: number, report: AgentStatusReport): void {
+    const status: AgentTurnStatus = report.active
+      ? 'active'
+      : report.awaitingInput
+        ? 'waiting for input'
+        : 'done';
+    const agent = this.agents.get(id);
+    if (agent) {
+      agent.turnStatus = status;
+      agent.awaitingAnswer = status === 'waiting for input';
+      agent.isWaiting = !report.active;
+      agent.turnActive = report.active;
+    }
+    const message: AgentStatus = report.active
+      ? { type: 'agentStatus', id, status: 'active' }
+      : { type: 'agentStatus', id, status: 'waiting', awaitingInput: report.awaitingInput };
+    this.broadcast({ ...message });
+    this.emitter.emit('agentStatus', id, status);
+  }
+
   // ── Lifecycle ───────────────────────────────────────────────
 
   dispose(): void {
@@ -152,28 +185,8 @@ export class AgentStateStore {
     }
     const persisted: PersistedAgent[] = [];
     for (const agent of this.agents.values()) {
-      // Background-spawn children are derived state: the 1s scan re-materializes
-      // them from sidecars after a restore. Persisting them would resurrect
-      // immortal characters whose completion signal never comes.
-      if (agent.spawnToolUseId) continue;
-      persisted.push({
-        id: agent.id,
-        sessionId: agent.sessionId,
-        terminalName: agent.terminalRef?.name ?? '',
-        isExternal: agent.isExternal || undefined,
-        jsonlFile: agent.jsonlFile,
-        projectDir: agent.projectDir,
-        folderName: agent.folderName,
-        teamName: agent.teamName,
-        agentName: agent.agentName,
-        isTeamLead: agent.isTeamLead,
-        leadAgentId: agent.leadAgentId,
-        teamUsesTmux: agent.teamUsesTmux,
-        backgroundAgentToolIds:
-          agent.backgroundAgentToolIds.size > 0 ? [...agent.backgroundAgentToolIds] : undefined,
-        palette: agent.palette,
-        hueShift: agent.hueShift,
-      });
+      const p = toPersistedAgent(agent);
+      if (p) persisted.push(p);
     }
     this.adapter.saveAgents(persisted);
   }

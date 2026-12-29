@@ -7,6 +7,7 @@ import { describe, expect, it } from 'vitest';
 
 import { CliArgsError, parseArgs } from '../src/cli.js';
 import { CLAUDE_HOOK_EVENTS } from '../src/providers/hook/claude/constants.js';
+import { removeTempDir } from './helpers/removeTempDir.js';
 
 const CLI_BUNDLE = path.join(__dirname, '../../dist/cli.js');
 const CLI_START_TIMEOUT_MS = 10_000;
@@ -159,6 +160,39 @@ describe('parseArgs', () => {
     expect(args.host).toBe('0.0.0.0');
     expect(args.token).toBe('my-token-123');
   });
+
+  // 18. Terminal is on by default; --no-terminal opts out
+  it('defaults terminal to enabled', () => {
+    expect(parseArgs([]).terminal).toBe(true);
+  });
+
+  it('disables the terminal with --no-terminal, independently of other flags', () => {
+    expect(parseArgs(['--no-terminal']).terminal).toBe(false);
+    expect(parseArgs(['--no-terminal', '--port', '3100'])).toMatchObject({
+      terminal: false,
+      port: 3100,
+    });
+  });
+
+  // 19. --allowed-host is repeatable and validated; --rotate-token is a switch
+  it('collects repeated --allowed-host values', () => {
+    expect(parseArgs([]).allowedHosts).toEqual([]);
+    expect(
+      parseArgs(['--allowed-host', 'mac.tailnet.ts.net', '--allowed-host', 'other.example'])
+        .allowedHosts,
+    ).toEqual(['mac.tailnet.ts.net', 'other.example']);
+  });
+
+  it('rejects a missing, malformed or wildcard --allowed-host', () => {
+    expect(() => parseArgs(['--allowed-host'])).toThrow(/Missing value/);
+    expect(() => parseArgs(['--allowed-host', 'evil@127.0.0.1'])).toThrow(CliArgsError);
+    expect(() => parseArgs(['--allowed-host', '0.0.0.0'])).toThrow(CliArgsError);
+  });
+
+  it('parses --rotate-token', () => {
+    expect(parseArgs([]).rotateToken).toBe(false);
+    expect(parseArgs(['--rotate-token']).rotateToken).toBe(true);
+  });
 });
 
 // The TTY consent prompt is gone: first-run consent is asked in the app, as
@@ -185,14 +219,14 @@ describe('dist/cli.js entry-point guard', () => {
    *  exercised anything. */
   const itBuilt = it.skipIf(!fs.existsSync(CLI_BUNDLE));
 
-  // 11. Direct execution still runs main() (--help exits 0 with usage)
+  // 20. Direct execution still runs main() (--help exits 0 with usage)
   itBuilt('runs main() when executed directly: --help prints usage and exits 0', async () => {
     const { code, stdout } = await runCli(['--help']);
     expect(code).toBe(0);
     expect(stdout).toContain('Usage: pixel-agents');
   });
 
-  // 12. Direct execution still runs main()'s port validation (rejects before listen())
+  // 21. Direct execution still runs main()'s port validation (rejects before listen())
   itBuilt(
     'runs main() when executed directly: invalid --port exits 1 without starting a server',
     async () => {
@@ -235,8 +269,8 @@ describe('dist/cli.js entry-point guard', () => {
       await body({ output: () => output, port });
     } finally {
       await stopChild(child);
-      fs.rmSync(tmpHome, { recursive: true, force: true });
-      fs.rmSync(workspaceDir, { recursive: true, force: true });
+      removeTempDir(tmpHome);
+      removeTempDir(workspaceDir);
     }
   }
 
@@ -464,8 +498,8 @@ describe('dist/cli.js entry-point guard', () => {
       expect(JSON.stringify(settings)).toContain(installedHook);
     } finally {
       await stopChild(child);
-      fs.rmSync(tmpHome, { recursive: true, force: true });
-      fs.rmSync(workspaceDir, { recursive: true, force: true });
+      removeTempDir(tmpHome);
+      removeTempDir(workspaceDir);
     }
   });
 });
