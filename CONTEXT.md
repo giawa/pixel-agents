@@ -71,7 +71,7 @@ A separate checkout of a Directory's repo on its own branch, created by Pixel Ag
 _Avoid_: workspace, quest, sandbox
 
 **Nickname**:
-An optional name given to an agent at launch, shown after its Directory ("app · reviewer · fix-login"). It only labels the agent; it never makes it a teammate.
+An optional name given to an agent at launch, or set later by its driver (Generic Agent API `taskUpdate`), shown after its Directory ("app · reviewer · fix-login"). It only labels the agent; it never makes it a teammate.
 _Avoid_: name (reserved for Teammates), title (that's the conversation's), label
 
 **Adopt**:

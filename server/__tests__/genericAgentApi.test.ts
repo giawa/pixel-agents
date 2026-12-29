@@ -309,10 +309,86 @@ describe('Generic Agent API', () => {
     });
   });
 
+  it('taskUpdate with a blank summary clears the nickname', async () => {
+    const config = await server.start({ store, runtime });
+    server.onGenericAgentEvent((agentId, event) => {
+      handler.handleEvent(agentId, event);
+    });
+    const broadcasts: Record<string, unknown>[] = [];
+    vi.spyOn(store, 'broadcast').mockImplementation((msg) => {
+      broadcasts.push(msg);
+    });
+
+    await postGenericEvent(config.port, config.token, 'agent-clear', {
+      kind: 'sessionStart',
+      agentName: 'Clear Me',
+      nickname: 'Before',
+    });
+    await postGenericEvent(config.port, config.token, 'agent-clear', {
+      kind: 'taskUpdate',
+      summary: '   ',
+    });
+
+    const agent = [...store.values()].find((a) => a.directoryName === 'Clear Me');
+    expect(agent?.nickname).toBeUndefined();
+    expect(broadcasts).toContainEqual({
+      type: 'agentNickname',
+      id: agent!.id,
+      nickname: undefined,
+    });
+  });
+
+  it('taskUpdate with a non-string summary is ignored without throwing', async () => {
+    const config = await server.start({ store, runtime });
+    server.onGenericAgentEvent((agentId, event) => {
+      handler.handleEvent(agentId, event);
+    });
+
+    await postGenericEvent(config.port, config.token, 'agent-bad', {
+      kind: 'sessionStart',
+      agentName: 'Bad Summary',
+      nickname: 'Kept',
+    });
+    const res = await postGenericEvent(config.port, config.token, 'agent-bad', {
+      kind: 'taskUpdate',
+      summary: 42,
+    });
+    expect(res.status).toBe(200);
+
+    const agent = [...store.values()].find((a) => a.directoryName === 'Bad Summary');
+    expect(agent?.nickname).toBe('Kept');
+  });
+
+  it('duplicate sessionStart with a fresher nickname updates the character', async () => {
+    const config = await server.start({ store, runtime });
+    server.onGenericAgentEvent((agentId, event) => {
+      handler.handleEvent(agentId, event);
+    });
+
+    await postGenericEvent(config.port, config.token, 'agent-dupe', {
+      kind: 'sessionStart',
+      agentName: 'Dupe',
+      nickname: 'Old task',
+    });
+    await postGenericEvent(config.port, config.token, 'agent-dupe', {
+      kind: 'sessionStart',
+      agentName: 'Dupe',
+      nickname: 'New task',
+    });
+
+    expect(store.size).toBe(1);
+    const agent = [...store.values()].find((a) => a.directoryName === 'Dupe');
+    expect(agent?.nickname).toBe('New task');
+  });
+
   it('taskUpdate for an unknown agent is a no-op', async () => {
     const config = await server.start({ store, runtime });
     server.onGenericAgentEvent((agentId, event) => {
       handler.handleEvent(agentId, event);
+    });
+    const broadcasts: Record<string, unknown>[] = [];
+    vi.spyOn(store, 'broadcast').mockImplementation((msg) => {
+      broadcasts.push(msg);
     });
 
     const res = await postGenericEvent(config.port, config.token, 'ghost-agent', {
@@ -321,5 +397,6 @@ describe('Generic Agent API', () => {
     });
     expect(res.status).toBe(200);
     expect(store.size).toBe(0);
+    expect(broadcasts.filter((m) => m.type === 'agentNickname')).toHaveLength(0);
   });
 });

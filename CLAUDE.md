@@ -109,7 +109,7 @@ Adding a new CLI integration is one subdirectory under `server/src/providers/hoo
 
 `core/asyncapi.yaml` is the contract. Pinned to **3.0.0** because `@asyncapi/modelina@5.10.1` declares `supportedVersions: ['3.0.0']` only; bumping to 3.1.0 produces `export type Root = any`. Revisit when Modelina ships 3.1.0 support.
 
-- **71 ServerMessage variants** (server → client) and **60 ClientMessage variants** (client → server). **`docs/design/protocol.md` lists every one by area, with what it carries and who receives it — read it before adding or changing a message**, and update it and these counts in the same change.
+- **72 ServerMessage variants** (server → client) and **60 ClientMessage variants** (client → server). **`docs/design/protocol.md` lists every one by area, with what it carries and who receives it — read it before adding or changing a message**, and update it and these counts in the same change.
 - **A new ClientMessage is privileged by default**: an unprivileged (view-only) connection may send `webviewReady` and nothing else (see "HTTP + WebSocket Server").
 - **Who hears what**: account and machine data (usage, PC shells, external assets, worktrees, the MCP's status, the tutorial) go to privileged sockets only; an answer or a refusal goes to its sender alone; a broadcast is never replayed, so whatever a late office needs is in the connect snapshot.
 

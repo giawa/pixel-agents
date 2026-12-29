@@ -757,7 +757,10 @@ export function useExtensionMessages(
         }
       } else if (msg.type === 'agentNickname') {
         // Live nickname update (e.g. a generic agent's task summary).
+        // Re-render the agent list so the card text follows, like
+        // agentWorktreeChanged does.
         os.setAgentNickname(msg.id as number, msg.nickname as string | undefined);
+        setAgents((prev) => [...prev]);
       } else if (msg.type === 'subagentToolStart') {
         const id = msg.id as number;
         const parentToolId = msg.parentToolId as string;
