@@ -22,7 +22,7 @@ function createTestAgent(overrides: Partial<AgentState> = {}): AgentState {
     activeToolNames: new Map(),
     activeSubagentToolIds: new Map(),
     activeSubagentToolNames: new Map(),
-    backgroundAgentToolIds: new Set(),
+    backgroundSpawns: new Map(),
     isWaiting: false,
     permissionSent: false,
     hadToolsInTurn: false,
@@ -68,6 +68,65 @@ describe('HookEventHandler', () => {
       claudeProvider,
       new SessionRouter(),
     );
+  });
+
+  // ── SubagentStop with inline teammates ─────────────────────
+
+  /** A lead with two in-process teammates, each with its own transcript. */
+  function leadWithTwoTeammates(): void {
+    agents.set(1, createTestAgent({ id: 1, sessionId: 'sess-1' }));
+    for (const id of [2, 3]) {
+      agents.set(
+        id,
+        createTestAgent({
+          id,
+          sessionId: 'sess-1',
+          leadAgentId: 1,
+          jsonlFile: `/test/sess-1/subagents/agent-${id}.jsonl`,
+        }),
+      );
+    }
+    handler.registerAgent('sess-1', 1);
+  }
+
+  const waitingIds = () =>
+    mockWebview.messages
+      .filter((m) => m.type === 'agentStatus' && m.status === 'waiting')
+      .map((m) => m.id);
+
+  it('SubagentStop naming a teammate transcript marks only that teammate waiting', () => {
+    leadWithTwoTeammates();
+
+    handler.handleEvent('claude', {
+      hook_event_name: 'SubagentStop',
+      session_id: 'sess-1',
+      agent_id: '2',
+      agent_transcript_path: '/test/sess-1/subagents/agent-2.jsonl',
+    });
+
+    expect(waitingIds()).toEqual([2]);
+    expect(agents.get(3)!.isWaiting).toBe(false);
+  });
+
+  it('SubagentStop from a helper that is no teammate marks no teammate waiting', () => {
+    leadWithTwoTeammates();
+
+    handler.handleEvent('claude', {
+      hook_event_name: 'SubagentStop',
+      session_id: 'sess-1',
+      agent_id: 'abc',
+      agent_transcript_path: '/test/sess-1/subagents/agent-abc.jsonl',
+    });
+
+    expect(waitingIds()).toEqual([]);
+  });
+
+  it('SubagentStop without a transcript path (older CLI) still marks every teammate', () => {
+    leadWithTwoTeammates();
+
+    handler.handleEvent('claude', { hook_event_name: 'SubagentStop', session_id: 'sess-1' });
+
+    expect(waitingIds().sort()).toEqual([2, 3]);
   });
 
   // ── PermissionRequest ───────────────────────────────────────
@@ -137,7 +196,7 @@ describe('HookEventHandler', () => {
     expect(agent.permissionSent).toBe(true);
   });
 
-  it('Notification idle_prompt marks agent waiting', () => {
+  it('Notification idle_prompt changes nothing (it follows every finished turn)', () => {
     const agent = createTestAgent({ id: 1 });
     agents.set(1, agent);
     handler.registerAgent('sess-1', 1);
@@ -148,13 +207,38 @@ describe('HookEventHandler', () => {
       notification_type: 'idle_prompt',
     });
 
-    expect(agent.isWaiting).toBe(true);
-    const msg = mockWebview.messages.find(
+    expect(mockWebview.messages.some((m) => m.type === 'agentStatus')).toBe(false);
+  });
+
+  it('a question is Waiting for input, not a permission request, until its answer', () => {
+    const agent = createTestAgent({ id: 1 });
+    agents.set(1, agent);
+    handler.registerAgent('sess-1', 1);
+    const send = (event: { hook_event_name: string; [key: string]: unknown }) =>
+      handler.handleEvent('claude', { session_id: 'sess-1', ...event });
+
+    send({
+      hook_event_name: 'PreToolUse',
+      tool_name: 'AskUserQuestion',
+      tool_input: {},
+      tool_use_id: 'toolu_Q',
+    });
+    send({ hook_event_name: 'PermissionRequest', tool_name: 'AskUserQuestion', tool_input: {} });
+    // Its notification names no tool: the same question, not a second request.
+    send({ hook_event_name: 'Notification', notification_type: 'permission_prompt' });
+
+    expect(agent.turnStatus).toBe('waiting for input');
+    expect(agent.permissionSent).toBe(false);
+    expect(mockWebview.messages.some((m) => m.type === 'agentToolPermission')).toBe(false);
+    const waiting = mockWebview.messages.filter(
       (m) => m.type === 'agentStatus' && m.status === 'waiting',
     );
-    expect(msg).toBeTruthy();
-    // idle_prompt = waiting on the user -> awaitingInput true ("Waiting for input")
-    expect(msg?.awaitingInput).toBe(true);
+    expect(waiting).toHaveLength(1);
+    expect(waiting[0].awaitingInput).toBe(true);
+
+    send({ hook_event_name: 'PostToolUse', tool_use_id: 'toolu_Q' });
+    expect(agent.turnStatus).toBe('active');
+    expect(agent.awaitingAnswer).toBe(false);
   });
 
   // ── Stop ────────────────────────────────────────────────────
@@ -186,7 +270,7 @@ describe('HookEventHandler', () => {
     agent.activeToolIds.add('bg-tool');
     agent.activeToolStatuses.set('bg-tool', 'Background task');
     agent.activeToolNames.set('bg-tool', 'Agent');
-    agent.backgroundAgentToolIds.add('bg-tool');
+    agent.backgroundSpawns.set('bg-tool', {});
     agents.set(1, agent);
     handler.registerAgent('sess-1', 1);
 
@@ -535,6 +619,41 @@ describe('HookEventHandler', () => {
     const doneMsg = mockWebview.messages.find((m) => m.type === 'agentToolDone');
     expect(doneMsg).toBeTruthy();
     expect(doneMsg?.toolId).toBe('hook-456');
+    expect(agent.currentHookToolId).toBeUndefined();
+  });
+
+  it('parallel tool calls each end their own row, so a later permission flags none of them', () => {
+    const agent = createTestAgent({ id: 1 });
+    agents.set(1, agent);
+    handler.registerAgent('sess-1', 1);
+    const pre = (id: string) =>
+      handler.handleEvent('claude', {
+        hook_event_name: 'PreToolUse',
+        session_id: 'sess-1',
+        tool_name: 'Bash',
+        tool_input: { command: 'true' },
+        tool_use_id: id,
+      });
+    const post = (id: string) =>
+      handler.handleEvent('claude', {
+        hook_event_name: 'PostToolUse',
+        session_id: 'sess-1',
+        tool_use_id: id,
+      });
+
+    pre('toolu_A');
+    pre('toolu_B');
+    post('toolu_A');
+    post('toolu_B');
+
+    const started = mockWebview.messages
+      .filter((m) => m.type === 'agentToolStart')
+      .map((m) => m.toolId);
+    const done = mockWebview.messages
+      .filter((m) => m.type === 'agentToolDone')
+      .map((m) => m.toolId);
+    expect(started).toEqual(['hook-toolu_A', 'hook-toolu_B']);
+    expect(done.sort()).toEqual(['hook-toolu_A', 'hook-toolu_B']);
     expect(agent.currentHookToolId).toBeUndefined();
   });
 

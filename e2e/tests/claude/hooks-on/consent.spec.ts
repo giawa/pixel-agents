@@ -5,27 +5,37 @@ import type { Frame, Locator } from '@playwright/test';
 
 import { expect, test } from '../../../fixtures/pixel-agents';
 import { ourHookEvents } from '../../../helpers/hooks';
-import { advanceIntroToConsentStep, finishIntro } from '../../../helpers/intro';
+import {
+  advanceIntroToChoices,
+  backInIntro,
+  chooseInIntro,
+  finishIntro,
+  introChoice,
+  readIntro,
+} from '../../../helpers/intro';
+import { E2E_AGENT_LABEL } from '../../../helpers/layout-seed';
 import { getSettingChecked, setSettings } from '../../../helpers/webview';
 
 /**
- * The Intro — the four-step first-run tour — and, inside it, the consent gate for modifying ~/.claude/settings.json.
+ * The Intro — the first-run tour — and, inside it, the consent gate for modifying ~/.claude/settings.json.
  * Every other spec seeds a granted Claude consent so hooks flow silently; these opt OUT via `seedConfig`, which is
  * what a real first run looks like. The tour is diegetic: a greeter stands near the office's bottom-left corner and
- * the IntroBubble is its speech bubble, driven by the server's `hooksConsentRequest`, paging welcome → Claude Code →
- * consent → all set. A choice sends immediately and moves to the closing step, from which Back allows a genuine
- * change of mind. Both surfaces render this component off the same message (standalone: standalone/hooks.spec.ts).
+ * the IntroDialog is its dialog box, driven by the server's `hooksConsentRequest`, paging welcome → (get Claude Code) →
+ * choices → all set. The choices step's Live updates box starts off; Continue sends its answer (ticked = install,
+ * left off = never) and moves to the closing step, from which Back allows a genuine change of mind. Both surfaces render this component off the same message (standalone: standalone/hooks.spec.ts).
  * The gate answers a 1-star review — a settings.json replaced with no prompt, backup or disclosure — so these assert
  * the ON-DISK consequence of each choice, not just that a prompt appeared.
  */
 
 const NO_CONSENT_CONFIG = {
-  vscode: { alwaysShowLabels: true },
-  standalone: { alwaysShowLabels: true },
+  vscode: { agentLabel: E2E_AGENT_LABEL, showHostDirectories: true },
+  standalone: { agentLabel: E2E_AGENT_LABEL, showHostDirectories: true },
   // hooksConsent deliberately absent -> parses to unanswered -> dialog shows.
+  // The Pixel Office MCP ask is unanswered too: a fresh install has answered
+  // nothing, and an answered one would make the Intro greet a returning user.
 };
 
-/** The in-app Intro. IntroBubble is the only role="dialog" element
+/** The in-app Intro. IntroDialog is the only role="dialog" element
  *  in the webview (the Settings/changelog modals don't carry the role). */
 function consentDialog(frame: Frame): Locator {
   return frame.getByRole('dialog');
@@ -122,7 +132,7 @@ function legacyClaudeSettings(thirdPartyCommand: string): unknown {
 test.describe('Hooks consent gate', () => {
   test.use({ seedConfig: NO_CONSENT_CONFIG });
 
-  test('fresh install: the Intro pages to the disclosure and Install writes the hooks @area:cross-cutting', async ({
+  test('fresh install: the Intro pages to the choices and Live updates writes the hooks @area:cross-cutting', async ({
     pixelAgents,
   }) => {
     const { frame, tmpHome, narrator } = pixelAgents;
@@ -131,10 +141,10 @@ test.describe('Hooks consent gate', () => {
     const dialog = await openConsentDialog(frame);
     await expect(dialog).toContainText('Welcome to Pixel Agents!');
 
-    // Diegetic: the tour is a greeter character's speech bubble, and the camera
-    // shifts so character + bubble are centered — the bubble ends up FULLY on
-    // screen (polled, because the camera lerps there over a few frames). That
-    // is what makes it unmissable without an office-blocking overlay.
+    // Diegetic: a greeter character speaks the tour in a dialog box along the
+    // office's foot, FULLY on screen, and the camera centres the character in
+    // the office left above it. That is what makes it unmissable without an
+    // office-blocking overlay.
     expect(await greeterPresent(frame)).toBe(true);
     await expect
       .poll(
@@ -156,12 +166,21 @@ test.describe('Hooks consent gate', () => {
       .toBe(true);
     narrator.check('a greeter character speaks the tour; the camera centers it fully on screen');
 
-    narrator.step('walking the tour to the consent step');
-    await advanceIntroToConsentStep(dialog);
+    narrator.step('walking the tour to the choices step');
+    await advanceIntroToChoices(dialog);
+    // Live updates starts ticked on a first run.
+    await expect(introChoice(dialog, 'hooks')).toHaveAttribute('aria-pressed', 'true');
 
-    // The disclosure is the point: what is written, what data moves, how to undo.
-    const text = (await dialog.textContent()) ?? '';
-    expect(text).toContain('One more thing: hooks!');
+    // The disclosure is the point: what is written, what data moves, how to undo —
+    // in full, behind the box's Read more.
+    await dialog
+      .getByTestId('intro-choice-hooks')
+      .getByRole('button', { name: 'Read more' })
+      .click();
+    // In a modal of their own, over the Intro.
+    const terms = frame.getByTestId('intro-choice-terms');
+    await expect(terms).toBeVisible();
+    const text = (await terms.textContent()) ?? '';
     expect(text).toMatch(/adds hooks for 12 Claude Code events/);
     expect(text).toContain('~/.claude/settings.json');
     expect(text).toContain('.pixel-agents.backup');
@@ -173,21 +192,19 @@ test.describe('Hooks consent gate', () => {
     narrator.check(
       'the consent step discloses event scope, payload destination, and how to remove',
     );
+    await frame.locator('body').press('Escape');
+    await expect(terms).toHaveCount(0);
 
-    // The consent step's controls, as an exact SET, not a count. The three
-    // choices carry the decision; Back and the close x only move or end the tour —
-    // neither sends anything, so neither is a dismissal synonym beside the
-    // choices (the x aborts the whole tour; Not Now answers and continues it).
-    expect(
-      (await dialog.getByRole('button').allTextContents()).map((t) => t.trim()).sort(),
-    ).toEqual(['x', 'Back', "Don't Ask Again", 'Install Hooks', 'Not Now'].sort());
-    narrator.check('exactly the three choices plus Back and the close x');
+    // No answer buttons beside the box: Continue sends what the boxes say.
+    await expect(dialog.getByRole('button', { name: 'Continue', exact: true })).toBeVisible();
+    await expect(dialog.getByRole('button', { name: 'Not Now' })).toHaveCount(0);
+    narrator.check('one box per choice and a single Continue');
 
     // Nothing has been written yet — the tour precedes any modification.
     expect(fs.existsSync(settingsPath(tmpHome))).toBe(false);
 
-    narrator.step('clicking Install Hooks');
-    await dialog.getByRole('button', { name: 'Install Hooks' }).click();
+    narrator.step('ticking Live updates and continuing');
+    await chooseInIntro(dialog, { hooks: true });
 
     await expect.poll(() => ourHookEvents(tmpHome).length, { timeout: 15_000 }).toBe(12);
     expect(ourHookEvents(tmpHome)).not.toContain('UserPromptSubmit');
@@ -209,112 +226,101 @@ test.describe('Hooks consent gate', () => {
 
     // The checkbox reflects ACTUAL install state, fed by the hooksStatus message.
     await expect
-      .poll(() => getSettingChecked(frame, 'Instant Detection (Hooks)'), { timeout: 15_000 })
+      .poll(() => getSettingChecked(frame, 'claude-code', 'Instant Detection (Hooks)'), {
+        timeout: 15_000,
+      })
       .toBe(true);
     narrator.check('Settings shows Instant Detection ON');
   });
 
-  test('Not Now writes nothing, continues the tour, and leaves consent ungranted @area:cross-cutting', async ({
+  test('Live updates left off warns first, writes nothing to ~/.claude, and persists hooks off @area:cross-cutting', async ({
     pixelAgents,
   }) => {
     const { frame, tmpHome, narrator } = pixelAgents;
 
     const dialog = await openConsentDialog(frame);
-    await advanceIntroToConsentStep(dialog);
+    await advanceIntroToChoices(dialog);
+    await readIntro(dialog);
+    // Live updates starts ticked on a first run: untick it, so every box is off.
+    await introChoice(dialog, 'hooks').click();
+    await expect(introChoice(dialog, 'hooks')).toHaveAttribute('aria-pressed', 'false');
 
-    narrator.step('declining with Not Now');
-    await dialog.getByRole('button', { name: 'Not Now' }).click();
-    // A decline still gets the closing step — hooks are optional, the office
-    // works without them, and the tour ends the same way for everyone.
-    await finishIntro(dialog);
-
-    // Settle: an install, had it happened, would land well inside this window.
-    await frame.page().waitForTimeout(3_000);
-    expect(fs.existsSync(settingsPath(tmpHome))).toBe(false);
-    expect(readConsent(tmpHome)).toBe(false);
-    // Not Now persists nothing — the user is asked again next time they open
-    // the office.
-    expect(readHooksEnabled(tmpHome)).not.toBe(false);
-    narrator.check('settings.json never created, consent still ungranted');
-
-    expect(await getSettingChecked(frame, 'Instant Detection (Hooks)')).toBe(false);
-    narrator.check('Settings shows Instant Detection OFF — the checkbox tells the truth');
-  });
-
-  test("Don't Ask Again writes nothing and persists hooks off @area:cross-cutting", async ({
-    pixelAgents,
-  }) => {
-    const { frame, tmpHome, narrator } = pixelAgents;
-
-    const dialog = await openConsentDialog(frame);
-    await advanceIntroToConsentStep(dialog);
-
-    narrator.step("declining permanently with Don't Ask Again");
-    await dialog.getByRole('button', { name: "Don't Ask Again" }).click();
+    narrator.step('continuing with every box off');
+    await dialog.getByRole('button', { name: 'Continue', exact: true }).click();
+    await expect(dialog.getByTestId('intro-choices-warning')).toBeVisible();
+    narrator.check('everything off is warned about before it is sent');
+    await dialog.getByRole('button', { name: 'Continue Anyway' }).click();
+    await expect(dialog).toContainText("You're all set!");
+    // Hooks are optional: the office works without them, and the tour ends the same way.
     await finishIntro(dialog);
 
     await expect.poll(() => readHooksEnabled(tmpHome), { timeout: 15_000 }).toBe(false);
     expect(fs.existsSync(settingsPath(tmpHome))).toBe(false);
     expect(readConsent(tmpHome)).toBe(false);
-    narrator.check('hooksEnabled persisted false, settings.json untouched');
+    narrator.check('hooksEnabled persisted false, settings.json never created');
+
+    expect(await getSettingChecked(frame, 'claude-code', 'Instant Detection (Hooks)')).toBe(false);
+    narrator.check('Settings shows Instant Detection OFF — the checkbox tells the truth');
   });
 
-  // Aborting the tour WITHOUT choosing. The close x (and Escape, which shares its
-  // close path) ends the tour from any step and SENDS nothing — there is no
-  // message whose mishandling could turn it into an approval. An abort must
-  // behave like Not Now and NOT like "Don't Ask Again": the difference is
-  // whether the user is ever asked again, and an abort that silently
-  // persisted hooks-off would strand them with the gate skipped forever. The
-  // whole Intro simply returns on the next open.
-  test('the close x aborts the tour and writes nothing, exactly like Not Now @area:cross-cutting', async ({
+  // The tour cannot be closed WITHOUT choosing: it has no close x, and Escape
+  // does nothing. Leaving it unanswered SENDS nothing — there is no message
+  // whose mishandling could turn it into an approval — and must NOT behave
+  // like leaving the box off: a silently persisted hooks-off would strand the
+  // user with the gate skipped forever.
+  test('the tour has no close and Escape writes nothing @area:cross-cutting', async ({
     pixelAgents,
   }) => {
     const { frame, tmpHome, narrator } = pixelAgents;
 
     const dialog = await openConsentDialog(frame);
-    // The x is on every step — here, mid-tour, one step before the disclosure.
-    await dialog.getByRole('button', { name: 'Continue' }).click();
-    await expect(dialog).toContainText('Claude Code');
+    // Mid-tour, past the welcome.
+    expect(await readIntro(dialog)).toMatch(/Pick what to turn on|only support Claude Code/);
 
-    narrator.step('aborting the tour with the x — no choice made');
-    await dialog.getByRole('button', { name: 'Close' }).click();
-    await expect(dialog).toBeHidden({ timeout: 15_000 });
+    narrator.step('pressing Escape — no choice made');
+    await expect(dialog.getByRole('button', { name: 'Close' })).toHaveCount(0);
+    await frame.page().keyboard.press('Escape');
 
     // Settle: an install, had it happened, would land well inside this window.
     await frame.page().waitForTimeout(3_000);
+    await expect(dialog).toBeVisible();
     expect(fs.existsSync(settingsPath(tmpHome))).toBe(false);
     expect(readConsent(tmpHome)).toBe(false);
     // The load-bearing half: an abort must NOT persist hooks-off, or the next
     // open skips the gate and the user is never asked again.
     expect(readHooksEnabled(tmpHome)).not.toBe(false);
-    narrator.check('settings.json never created, consent ungranted, hooks-off not persisted');
+    narrator.check(
+      'the tour still up, settings.json never created, consent ungranted, hooks-off not persisted',
+    );
   });
 
-  // Change of mind, the honest kind: Install lands the hooks, Back re-opens
-  // the consent step, and a revised "Don't Ask Again" must UNDO the install —
+  // Change of mind, the honest kind: Live updates lands the hooks, Back re-opens
+  // the choices step, and unticking it must UNDO the install —
   // uninstall plus persisted hooks-off. Recording the preference beside live
   // entries is the historical stranding bug (entries firing, checkbox lying,
   // gate skipped forever), so this asserts the disk, not the buttons.
-  test("Back from the closing step lets Don't Ask Again undo a landed install @area:cross-cutting", async ({
+  test('Back from the closing step lets unticking Live updates undo a landed install @area:cross-cutting', async ({
     pixelAgents,
   }) => {
     const { frame, tmpHome, narrator } = pixelAgents;
 
     const dialog = await openConsentDialog(frame);
-    await advanceIntroToConsentStep(dialog);
+    await advanceIntroToChoices(dialog);
 
     narrator.step('installing, then walking back to revise');
-    await dialog.getByRole('button', { name: 'Install Hooks' }).click();
+    await chooseInIntro(dialog, { hooks: true });
     await expect.poll(() => ourHookEvents(tmpHome).length, { timeout: 15_000 }).toBe(12);
     expect(readConsent(tmpHome)).toBe(true);
     narrator.check('the install landed');
 
     await expect(dialog).toContainText("You're all set!");
-    await dialog.getByRole('button', { name: 'Back' }).click();
-    await expect(dialog.getByRole('button', { name: 'Install Hooks' })).toBeVisible();
+    await readIntro(dialog);
+    await backInIntro(dialog, introChoice(dialog, 'hooks'));
+    await expect(introChoice(dialog, 'hooks')).toHaveAttribute('aria-pressed', 'true');
 
-    narrator.step("revising to Don't Ask Again");
-    await dialog.getByRole('button', { name: "Don't Ask Again" }).click();
+    narrator.step('unticking Live updates');
+    await introChoice(dialog, 'hooks').click();
+    await chooseInIntro(dialog);
 
     await expect.poll(() => ourHookEvents(tmpHome).length, { timeout: 15_000 }).toBe(0);
     await expect.poll(() => readHooksEnabled(tmpHome), { timeout: 15_000 }).toBe(false);
@@ -322,47 +328,8 @@ test.describe('Hooks consent gate', () => {
 
     await finishIntro(dialog);
     // The checkbox tells the truth about the revised state.
-    expect(await getSettingChecked(frame, 'Instant Detection (Hooks)')).toBe(false);
+    expect(await getSettingChecked(frame, 'claude-code', 'Instant Detection (Hooks)')).toBe(false);
     narrator.check('Settings shows Instant Detection OFF');
-  });
-
-  // The other stranding cell of the revision matrix: "Don't Ask Again", Back,
-  // "Not Now". The decline persisted hooks-off, and the consent gate reads a
-  // hooks-off preference as never-ask-again — so a "Not Now" that wrote
-  // nothing here would retire an ask whose FINAL answer was "ask me again".
-  // The revision must take back the decline AND the preference it wrote.
-  test("Back after Don't Ask Again lets Not Now bring the ask back @area:cross-cutting", async ({
-    pixelAgents,
-  }) => {
-    const { frame, tmpHome, narrator } = pixelAgents;
-
-    const dialog = await openConsentDialog(frame);
-    await advanceIntroToConsentStep(dialog);
-
-    narrator.step("declining with Don't Ask Again, then walking back to revise");
-    await dialog.getByRole('button', { name: "Don't Ask Again" }).click();
-    await expect.poll(() => readHooksEnabled(tmpHome), { timeout: 15_000 }).toBe(false);
-    narrator.check('the decline persisted hooks-off');
-
-    await expect(dialog).toContainText("You're all set!");
-    await dialog.getByRole('button', { name: 'Back' }).click();
-    await expect(dialog.getByRole('button', { name: 'Install Hooks' })).toBeVisible();
-
-    narrator.step('revising to Not Now');
-    await dialog.getByRole('button', { name: 'Not Now' }).click();
-
-    // The decline's own preference write is taken back with it: the key is
-    // gone (default true applies), consent is unanswered, nothing installed.
-    await expect.poll(() => readHooksEnabled(tmpHome), { timeout: 15_000 }).not.toBe(false);
-    expect(readConsent(tmpHome)).toBe(false);
-    expect(ourHookEvents(tmpHome)).toEqual([]);
-    narrator.check('hooks-off un-persisted and consent unanswered — the ask can return');
-
-    await finishIntro(dialog);
-    // The on-disk state above IS what makes the ask return: the consent gate
-    // asks exactly when consent is unanswered, the preference is default, and
-    // nothing is installed (the wire-level re-ask on the next connect is
-    // pinned in server/__tests__/consentFlow.test.ts).
   });
 
   // The population issue #377 is about: a settings.json we refuse to touch.
@@ -372,27 +339,26 @@ test.describe('Hooks consent gate', () => {
   //    click, or the user walks away believing hooks are running over a file
   //    that was never written.
   // 2. The ask has to be recoverable. Install records the grant BEFORE it
-  //    writes, so a failed install leaves a grant with nothing on disk — and
-  //    the grant alone retires the ask forever. A revised "Not Now" must take
-  //    that grant back.
+  //    writes, so a failed install leaves a grant with nothing on disk. A
+  //    revision (the box unticked) must take that grant back.
   test.describe('when settings.json cannot be parsed', () => {
     test.use({ seedClaudeSettings: '{ "permissions": { "allow": [ "Bash(ls:*)" ]' });
 
-    test('a failed install is reported, and Not Now brings the ask back @area:cross-cutting', async ({
+    test('a failed install is reported, and unticking takes its grant back @area:cross-cutting', async ({
       pixelAgents,
     }) => {
       const { frame, tmpHome, narrator } = pixelAgents;
 
       const dialog = await openConsentDialog(frame);
-      await advanceIntroToConsentStep(dialog);
+      await advanceIntroToChoices(dialog);
 
-      narrator.step('clicking Install Hooks over an unparseable settings.json');
-      await dialog.getByRole('button', { name: 'Install Hooks' }).click();
+      narrator.step('ticking Live updates over an unparseable settings.json');
+      await chooseInIntro(dialog, { hooks: true });
 
       // The installer refuses to rewrite a shape it cannot read, so nothing of
       // ours reaches the file — and the closing step says so rather than
       // claiming success.
-      await expect(dialog).toContainText("Hooks couldn't be installed", { timeout: 15_000 });
+      await expect(dialog).toContainText("hooks couldn't be installed", { timeout: 15_000 });
       await expect(dialog).not.toContainText("You're all set!");
       expect(ourHookEvents(tmpHome)).toEqual([]);
       narrator.check('the closing step reports the failure instead of congratulating');
@@ -403,25 +369,25 @@ test.describe('Hooks consent gate', () => {
       );
       narrator.check('the unparseable file was left byte-for-byte alone');
 
-      narrator.step('walking back and revising to Not Now');
-      await dialog.getByRole('button', { name: 'Back' }).click();
-      await expect(dialog.getByRole('button', { name: 'Install Hooks' })).toBeVisible();
-      await dialog.getByRole('button', { name: 'Not Now' }).click();
+      narrator.step('walking back and unticking Live updates');
+      await readIntro(dialog);
+      await backInIntro(dialog, introChoice(dialog, 'hooks'));
+      await introChoice(dialog, 'hooks').click();
+      await chooseInIntro(dialog);
       await finishIntro(dialog);
 
-      // The load-bearing half: the grant the failed install left is taken back,
-      // so the whole Intro returns on the next open. Keying the revert off
-      // "are hooks installed" saw nothing to undo here and left the user with
-      // an ask that never came back.
+      // The load-bearing half: the grant the failed install left is taken back.
+      // Keying the revert off "are hooks installed" saw nothing to undo here
+      // and left a grant behind for a user whose final answer was off.
       await expect.poll(() => readConsent(tmpHome), { timeout: 15_000 }).toBe(false);
-      expect(readHooksEnabled(tmpHome)).not.toBe(false);
-      narrator.check('the grant is revoked and hooks-off is not persisted — the ask returns');
+      await expect.poll(() => readHooksEnabled(tmpHome), { timeout: 15_000 }).toBe(false);
+      narrator.check('the grant is revoked and hooks are off, as the final answer says');
     });
   });
 
   // A stray click on the office around the bubble must not read as an answer —
-  // OR as an abort. This is a decision surface: only the bubble's own buttons
-  // and Escape do anything at all. The office is live behind the tour (that is
+  // OR as an abort. This is a decision surface: only the dialog's own buttons
+  // do anything at all. The office is live behind the tour (that is
   // the point of the diegetic bubble), so the most common accidental gesture —
   // clicking somewhere in the office — must leave the tour exactly where it was.
   test('clicking the office around the bubble neither answers nor dismisses @area:cross-cutting', async ({
@@ -432,9 +398,9 @@ test.describe('Hooks consent gate', () => {
     const dialog = await openConsentDialog(frame);
 
     narrator.step('clicking the office beside the greeter');
-    // Top-left corner of the canvas — away from the centered character+bubble.
-    // force: the click targets the canvas even if some overlay pixel intercepts.
-    await frame.locator('canvas').click({ position: { x: 8, y: 8 }, force: true });
+    // Top-left corner of the office canvas (the dialog box draws a canvas of its own: the
+    // speaker's face). force: the click lands even if some overlay pixel intercepts.
+    await frame.getByTestId('office-canvas').click({ position: { x: 8, y: 8 }, force: true });
     await frame.page().waitForTimeout(1_000);
 
     await expect(dialog).toBeVisible();
@@ -451,7 +417,8 @@ test.describe('Hooks consent gate / pre-consent install', () => {
   // The legacy install must exist BEFORE the extension activates — the gate
   // reads settings.json during activation, so a test-body write is too late.
   test.use({
-    seedConfig: NO_CONSENT_CONFIG,
+    // The Pixel Office MCP answered, so its own ask raises no dialog either.
+    seedConfig: { ...NO_CONSENT_CONFIG, officeMcpConsent: 'declined' },
     seedClaudeSettings: legacyClaudeSettings(THIRD_PARTY),
   });
 
@@ -481,17 +448,18 @@ test.describe('Hooks consent gate / pre-consent install', () => {
     // dialog here means none was ever raised. Two ways this fails if a prompt
     // comes back: the dialog assertion below, and the migration poll above,
     // which could not have reached 12 with the install gated behind an
-    // unanswered dialog. Matched on the dialog role and again on the tail of
-    // the shared disclosure block, which EVERY consent variant carries, so a
-    // re-introduced prompt of any wording fails this.
+    // unanswered dialog. Matched on the dialog role and again on the choices
+    // step's title.
     narrator.step('checking for a consent dialog');
     await expect(consentDialog(frame)).toHaveCount(0);
-    await expect(frame.getByText(/remove the hooks at any time/i)).toHaveCount(0);
+    await expect(frame.getByText('Pick what to turn on')).toHaveCount(0);
     narrator.check('no consent dialog was ever raised');
 
     // Migrated hooks are live, and the checkbox says so.
     await expect
-      .poll(() => getSettingChecked(frame, 'Instant Detection (Hooks)'), { timeout: 15_000 })
+      .poll(() => getSettingChecked(frame, 'claude-code', 'Instant Detection (Hooks)'), {
+        timeout: 15_000,
+      })
       .toBe(true);
     narrator.check('Settings shows Instant Detection ON');
   });
@@ -509,7 +477,7 @@ test.describe('Hooks consent gate / pre-consent install', () => {
     // The silent migration lands first, so the toggle below is a genuine state
     // change over live hooks rather than a no-op click.
     await expect.poll(() => ourHookEvents(tmpHome).length, { timeout: 30_000 }).toBe(12);
-    expect(await getSettingChecked(frame, 'Instant Detection (Hooks)')).toBe(true);
+    expect(await getSettingChecked(frame, 'claude-code', 'Instant Detection (Hooks)')).toBe(true);
     narrator.check('migrated hooks installed and the checkbox reads ON');
 
     narrator.step('toggling Instant Detection (Hooks) OFF');
@@ -523,7 +491,7 @@ test.describe('Hooks consent gate / pre-consent install', () => {
     expect(readConsent(tmpHome)).toBe(true);
     narrator.check('our entries gone, third-party hook kept, hooks persisted off');
 
-    expect(await getSettingChecked(frame, 'Instant Detection (Hooks)')).toBe(false);
+    expect(await getSettingChecked(frame, 'claude-code', 'Instant Detection (Hooks)')).toBe(false);
     narrator.check('Settings shows Instant Detection OFF');
   });
 });
@@ -544,7 +512,11 @@ test.describe('Hooks consent gate / pre-consent install', () => {
  */
 test.describe('Hooks consent gate / toggle-off failure', () => {
   test.use({
-    seedConfig: { vscode: { alwaysShowLabels: true }, hooksConsent: { claude: 'granted' } },
+    seedConfig: {
+      vscode: { agentLabel: E2E_AGENT_LABEL, showHostDirectories: true },
+      hooksConsent: { claude: 'granted' },
+      officeMcpConsent: 'declined',
+    },
   });
 
   test.skip(process.platform === 'win32', 'chmod-based write failure is not meaningful on Windows');
@@ -558,7 +530,7 @@ test.describe('Hooks consent gate / toggle-off failure', () => {
     // Startup installed for real (consent seeded), so the checkbox is ON and
     // the toggle below is a genuine state change rather than a no-op click.
     await expect.poll(() => ourHookEvents(tmpHome).length, { timeout: 30_000 }).toBe(12);
-    expect(await getSettingChecked(frame, 'Instant Detection (Hooks)')).toBe(true);
+    expect(await getSettingChecked(frame, 'claude-code', 'Instant Detection (Hooks)')).toBe(true);
     narrator.check('hooks installed and the checkbox reads ON');
 
     const before = fs.readFileSync(settingsPath(tmpHome), 'utf8');

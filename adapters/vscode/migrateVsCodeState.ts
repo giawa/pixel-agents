@@ -16,21 +16,34 @@
 import * as vscode from 'vscode';
 
 import type { StateAdapter } from '../../core/src/adapter.js';
+import { agentLabelFromAlwaysShowLabels } from '../../core/src/agentLabelSetting.js';
 import type { PersistedAgent } from '../../core/src/schemas.js';
 import { readLayoutFromFile, writeLayoutToFile } from '../../server/src/layoutPersistence.js';
 
-/** VS Code globalState keys → setting key passed to adapter.getSetting/setSetting.
+/** VS Code globalState keys → setting key passed to adapter.getSetting/setSetting,
+ *  with `convert` where the setting has a new shape (the legacy value → the
+ *  one stored, which the read-back is verified against).
  *  `pixel-agents.hooksEnabled` is NOT here: a legacy hooks-off is deliberately
- *  discarded rather than migrated (see the branch below). */
-const SETTINGS_MIGRATIONS: readonly { vscodeKey: string; settingKey: string }[] = [
+ *  discarded rather than migrated (see the branch below), and the retired
+ *  `pixel-agents.hooksInfoShown` is dropped. */
+const SETTINGS_MIGRATIONS: readonly {
+  vscodeKey: string;
+  settingKey: string;
+  convert?: (legacy: unknown) => unknown;
+}[] = [
   { vscodeKey: 'pixel-agents.soundEnabled', settingKey: 'pixel-agents.soundEnabled' },
   { vscodeKey: 'pixel-agents.lastSeenVersion', settingKey: 'pixel-agents.lastSeenVersion' },
-  { vscodeKey: 'pixel-agents.alwaysShowLabels', settingKey: 'pixel-agents.alwaysShowLabels' },
+  {
+    vscodeKey: 'pixel-agents.alwaysShowLabels',
+    settingKey: 'pixel-agents.agentLabel',
+    convert: (legacy) => agentLabelFromAlwaysShowLabels(legacy === true),
+  },
   { vscodeKey: 'pixel-agents.watchAllSessions', settingKey: 'pixel-agents.watchAllSessions' },
-  { vscodeKey: 'pixel-agents.hooksInfoShown', settingKey: 'pixel-agents.hooksInfoShown' },
 ];
 
 const VSCODE_KEY_HOOKS_ENABLED = 'pixel-agents.hooksEnabled';
+/** The retired first-run hooks notice's "seen" flag: nothing reads it any more. */
+const VSCODE_KEY_HOOKS_INFO_SHOWN = 'pixel-agents.hooksInfoShown';
 
 const WORKSPACE_KEY_AGENTS = 'pixel-agents.agents';
 const WORKSPACE_KEY_AGENT_SEATS = 'pixel-agents.agentSeats';
@@ -40,14 +53,15 @@ export function migrateVsCodeState(context: vscode.ExtensionContext, adapter: St
   const pending: string[] = [];
 
   // ── Settings (globalState) ──
-  for (const { vscodeKey, settingKey } of SETTINGS_MIGRATIONS) {
+  for (const { vscodeKey, settingKey, convert } of SETTINGS_MIGRATIONS) {
     const legacyValue = context.globalState.get<unknown>(vscodeKey);
     if (legacyValue === undefined) continue;
+    const value = convert ? convert(legacyValue) : legacyValue;
 
     try {
-      adapter.setSetting(settingKey, legacyValue);
+      adapter.setSetting(settingKey, value);
       const verify = adapter.getSetting<unknown>(settingKey, undefined);
-      if (deepEqual(verify, legacyValue)) {
+      if (deepEqual(verify, value)) {
         void context.globalState.update(vscodeKey, undefined);
       } else {
         pending.push(vscodeKey);
@@ -63,8 +77,10 @@ export function migrateVsCodeState(context: vscode.ExtensionContext, adapter: St
   // having been told what hooks add or where the data goes. They get the Intro
   // and decide with the full disclosure. The key is still cleared, or it counts
   // as unmigrated forever and warns on every launch.
-  if (context.globalState.get<unknown>(VSCODE_KEY_HOOKS_ENABLED) !== undefined) {
-    void context.globalState.update(VSCODE_KEY_HOOKS_ENABLED, undefined);
+  for (const key of [VSCODE_KEY_HOOKS_ENABLED, VSCODE_KEY_HOOKS_INFO_SHOWN]) {
+    if (context.globalState.get<unknown>(key) !== undefined) {
+      void context.globalState.update(key, undefined);
+    }
   }
 
   // ── Agents (workspaceState) ──

@@ -2,12 +2,13 @@
   "name": "pixel-agents",
   "displayName": "Pixel Agents",
   "description": "Pixel art office where your Claude Code agents come to life as animated characters",
-  "version": "1.4.1",
+  "version": "1.7.0",
   "publisher": "pablodelucca",
   "repository": {
     "type": "git",
     "url": "https://github.com/pixel-agents-hq/pixel-agents"
   },
+  "homepage": "https://pixel-agents.com",
   "workspaces": [
     "server",
     "webview-ui"
@@ -37,6 +38,7 @@
     "dist/cli.js",
     "dist/extension.js",
     "dist/hooks/claude-hook.js",
+    "dist/hooks/claude-statusline.js",
     "dist/uninstall.js",
     "dist/assets/",
     "dist/webview/",
@@ -103,8 +105,8 @@
     "asyncapi:validate": "node scripts/validate-asyncapi.mjs",
     "check-types": "tsc --noEmit && tsc --noEmit -p server/tsconfig.test.json",
     "prepare": "husky",
-    "lint": "eslint adapters/vscode server core && cd webview-ui && eslint .",
-    "lint:fix": "eslint adapters/vscode server core --fix && cd webview-ui && eslint . --fix",
+    "lint": "eslint adapters/vscode server core e2e && cd webview-ui && eslint .",
+    "lint:fix": "eslint adapters/vscode server core e2e --fix && cd webview-ui && eslint . --fix",
     "import-tileset": "tsx scripts/import-tileset-cli.ts",
     "format": "prettier --write \"adapters/vscode/**/*.ts\" \"server/**/*.ts\" \"core/src/**/*.ts\" \"webview-ui/src/**/*.{ts,tsx,css}\" \"*.{js,mjs}\" \"webview-ui/*.{js,ts}\"",
     "format:check": "prettier --check \"adapters/vscode/**/*.ts\" \"server/**/*.ts\" \"core/src/**/*.ts\" \"webview-ui/src/**/*.{ts,tsx,css}\" \"*.{js,mjs}\" \"webview-ui/*.{js,ts}\"",
@@ -129,7 +131,7 @@
     "@types/node": "26.x",
     "@types/pngjs": "^6.0.5",
     "@types/vscode": "^1.105.0",
-    "@vscode/test-electron": "^2.5.2",
+    "@vscode/test-electron": "^3.1.0",
     "allure-commandline": "^2.38.1",
     "allure-playwright": "^3.7.1",
     "esbuild": "^0.28.0",
@@ -151,6 +153,7 @@
     "adapters/vscode/**/*.ts": "eslint --fix",
     "server/**/*.ts": "eslint --fix",
     "core/src/**/*.ts": "eslint --fix",
+    "e2e/**/*.ts": "eslint --fix",
     "webview-ui/src/**/*.{ts,tsx}": "eslint --fix",
     "scripts/**/*.{js,mjs}": "prettier --write",
     "*.{ts,tsx,js,mjs,css,json,md}": "prettier --write",
@@ -172,5 +175,8 @@
     "webapi-parser": {
       "ajv": "^6.15.0"
     }
+  },
+  "optionalDependencies": {
+    "@lydell/node-pty": "^1.2.0-beta.12"
   }
 }

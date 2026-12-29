@@ -1,14 +1,15 @@
-import { pickDiversePalette } from '../../../../core/src/paletteUtils.js';
+import { findPath, getWalkableTiles, isWalkable } from '../../../../core/src/layout/tileMap.js';
+import { spotBeside } from '../../../../core/src/layout/visitSpot.js';
+import { pairWorkstations } from '../../../../core/src/layout/workstations.js';
+import type { AgentWorktree, LayoutBuildout } from '../../../../core/src/messages.js';
+import { chooseLook } from '../../../../core/src/paletteUtils.js';
 import {
-  AUTO_ON_FACING_DEPTH,
-  AUTO_ON_SIDE_DEPTH,
   CHARACTER_HIT_HALF_WIDTH,
   CHARACTER_HIT_HEIGHT,
   CHARACTER_SITTING_OFFSET_PX,
   DISMISS_BUBBLE_FAST_FADE_SEC,
   FURNITURE_ANIM_INTERVAL_SEC,
   GREETER_ID,
-  GREETER_TILE_MARGIN,
   INACTIVE_SEAT_TIMER_MIN_SEC,
   INACTIVE_SEAT_TIMER_RANGE_SEC,
   MAX_PET_ID_LENGTH,
@@ -16,7 +17,8 @@ import {
   PET_HIT_HEIGHT,
   WAITING_BUBBLE_DURATION_SEC,
 } from '../../constants.js';
-import { getAnimationFrames, getCatalogEntry, getOnStateType } from '../layout/furnitureCatalog.js';
+import { contextUsedShare } from '../contextGauge.js';
+import { activeCatalog, getAnimationFrames, getStateVariant } from '../layout/furnitureCatalog.js';
 import {
   createDefaultLayout,
   getBlockedTiles,
@@ -24,7 +26,6 @@ import {
   layoutToSeats,
   layoutToTileMap,
 } from '../layout/layoutSerializer.js';
-import { findPath, getWalkableTiles, isWalkable } from '../layout/tileMap.js';
 import { getPetCount, getPetName } from '../sprites/petSpriteData.js';
 import { getLoadedCharacterCount } from '../sprites/spriteData.js';
 import type {
@@ -38,23 +39,59 @@ import type {
   TileType as TileTypeVal,
 } from '../types.js';
 import { CharacterState, Direction, PetState, TILE_SIZE } from '../types.js';
-import { createCharacter, updateCharacter } from './characters.js';
+import { tickBlink } from './blink.js';
+import { BuildoutPlayer } from './buildoutPlayer.js';
+import {
+  createCharacter,
+  restInChair,
+  updateCharacter,
+  updateHelper,
+  updateVisit,
+} from './characters.js';
+import { GreeterHandoff } from './greeterHandoff.js';
 import { advanceMatrixEffect, startMatrixEffect } from './matrixEffectState.js';
 import { createPet, updatePet } from './petEntity.js';
+import { PiecesController } from './piecesController.js';
 import { anchorTile, closestFreeSeat } from './seatPlacement.js';
+import { VisitsController } from './visitsController.js';
 
-/** Internal helper: facing-tile coords for a seat. Returns null for invalid direction. */
-function seatFacingOffset(direction: Direction): { dCol: number; dRow: number } {
-  if (direction === Direction.RIGHT) return { dCol: 1, dRow: 0 };
-  if (direction === Direction.LEFT) return { dCol: -1, dRow: 0 };
-  if (direction === Direction.DOWN) return { dCol: 0, dRow: 1 };
-  return { dCol: 0, dRow: -1 };
+/** Whether a character sits in a chair: helpers stand by their lead, and a
+ *  departing character is leaving. */
+function takesSeat(ch: Character): boolean {
+  return !ch.isSubagent && ch.matrixEffect !== 'despawn';
+}
+
+type Tile = { col: number; row: number };
+
+function sameMap<K, V>(a: ReadonlyMap<K, V>, b: ReadonlyMap<K, V>): boolean {
+  return a.size === b.size && [...a].every(([k, v]) => b.get(k) === v);
+}
+
+/** Score by steps from `from` (Manhattan distance). */
+function manhattanFrom(from: Tile): (tile: Tile) => number {
+  return (tile) => Math.abs(tile.col - from.col) + Math.abs(tile.row - from.row);
+}
+
+/** Score by rings around `home`: the 8 tiles around it before any 2 away, so
+ *  helpers surround their lead instead of lining up beside it (a diagonal
+ *  neighbour and a tile 2 straight away are equally far in steps). */
+function ringsAround(home: Tile): (tile: Tile) => number {
+  return (tile) => {
+    const dc = Math.abs(tile.col - home.col);
+    const dr = Math.abs(tile.row - home.row);
+    return Math.max(dc, dr) * 1000 + dc + dr;
+  };
 }
 
 export class OfficeState {
   layout: OfficeLayout;
   tileMap: TileTypeVal[][];
   seats: Map<string, Seat>;
+  /** Seat uid → the uid of the workstation that seat works at (workstations.ts). */
+  seatWorkstations: Map<string, string> = new Map();
+  /** Piece uid → the declared state it shows in the current furniture instances
+   *  (its state rules under pieceFacts); pieces showing their usual sprite are absent. */
+  private shownStates: ReadonlyMap<string, string> = new Map();
   blockedTiles: Set<string>;
   furniture: FurnitureInstance[];
   walkableTiles: Array<{ col: number; row: number }>;
@@ -62,8 +99,35 @@ export class OfficeState {
   pets: Pet[] = [];
   /** Accumulated time for furniture animation frame cycling */
   furnitureAnimTimer = 0;
-  selectedAgentId: number | null = null;
-  cameraFollowId: number | null = null;
+  private _selectedAgentId: number | null = null;
+  private readonly selectionListeners = new Set<(id: number | null) => void>();
+  get selectedAgentId(): number | null {
+    return this._selectedAgentId;
+  }
+  set selectedAgentId(id: number | null) {
+    if (this._selectedAgentId === id) return;
+    this._selectedAgentId = id;
+    for (const listener of this.selectionListeners) listener(id);
+  }
+  /** Observe selectedAgentId changes. React (the card bars) subscribes so
+   *  imperative canvas selection can drive card highlights — everything else
+   *  about selection stays out of React state. Returns the unsubscribe. */
+  subscribeSelection(listener: (id: number | null) => void): () => void {
+    this.selectionListeners.add(listener);
+    return () => this.selectionListeners.delete(listener);
+  }
+  /** What the camera centres on: a followed agent's character, or the piece of
+   *  interactive furniture clicked last (centred on as a clicked character is
+   *  followed). One at a time; a manual pan or a click anywhere else lets go. */
+  cameraTarget: { kind: 'agent'; id: number } | { kind: 'piece'; uid: string } | null = null;
+  /** The agent the camera follows, or null. */
+  get cameraFollowId(): number | null {
+    return this.cameraTarget?.kind === 'agent' ? this.cameraTarget.id : null;
+  }
+  /** The piece the camera centres on, or null. */
+  get cameraPieceUid(): string | null {
+    return this.cameraTarget?.kind === 'piece' ? this.cameraTarget.uid : null;
+  }
   hoveredAgentId: number | null = null;
   hoveredTile: { col: number; row: number } | null = null;
   /** Maps "parentId:toolId" → sub-agent character ID (negative) */
@@ -71,11 +135,18 @@ export class OfficeState {
   /** Reverse lookup: sub-agent character ID → parent info */
   subagentMeta: Map<number, { parentAgentId: number; parentToolId: string }> = new Map();
   private nextSubagentId = -1;
+  /** Where each sub-agent stood when a resync detached it ("parentId:toolId" →
+   *  spot). A sub the resync replay re-creates returns there without a spawn
+   *  effect; one it doesn't was stale and stays gone. */
+  private resyncSubagentSpots = new Map<
+    string,
+    { x: number; y: number; tileCol: number; tileRow: number; dir: Character['dir'] }
+  >();
 
   /**
-   * folderName → list of Area labels that workspace folder belongs to.
+   * directoryName → list of Area labels that Directory belongs to.
    * Populated by useExtensionMessages on `areaMappingsLoaded`. Consulted by
-   * `findFreeSeat()` to bias new agents toward seats inside their folder's Area.
+   * `findFreeSeat()` to bias new agents toward seats inside their Directory's Area.
    */
   areaMappings: Record<string, string[]> = {};
 
@@ -94,12 +165,77 @@ export class OfficeState {
   greeter: Character | null = null;
 
   /** World-space point the camera drifts to while the greeter is up
-   *  (the bubble overlay recomputes it every frame: the combined center of the
-   *  character and its speech bubble). An explicit cameraFollowId outranks it. */
+   *  (the Intro's dialog recomputes it every frame: the greeter, centred in what the
+   *  dialog leaves of the office). An explicit cameraTarget outranks it. */
   greeterCameraTarget: { x: number; y: number } | null = null;
   /** Latched by a manual pan during the ask: the user took the camera, so the
    *  overlay's per-frame updates stop re-centering. Reset on spawn/despawn. */
   private greeterCameraCancelled = false;
+  /** The Intro's camera goes to its first target at once (no drift): the
+   *  office opens already centred on the greeter's spot. */
+  private greeterCameraSnap = false;
+  /** Where the greeter appeared (world px, its feet): what the Intro's camera
+   *  stays on, wherever the greeter walks to afterwards. */
+  greeterHome: { x: number; y: number } | null = null;
+
+  /** The Buildout playing, if any: drawing reads it (shownLayout, shownTileMap). */
+  readonly buildout = new BuildoutPlayer();
+
+  /** Interactive furniture: each piece's facts, state, label and click, and the
+   *  piece under a pointer (piecesController.ts). */
+  readonly pieces = new PiecesController({
+    layout: () => this.layout,
+    shownLayout: () => this.shownLayout(),
+    furniture: () => this.furniture,
+    characters: this.characters,
+    seats: () => this.seats,
+    seatWorkstations: () => this.seatWorkstations,
+    areaMappings: () => this.areaMappings,
+    occupiedAt: (x, y) => this.getCharacterAt(x, y) !== null || this.getPetAt(x, y) !== null,
+    shellsChanged: () => this.rebuildFurnitureInstances(),
+  });
+
+  /** Visits, Message shows and Buildout work: each character's errand stack. */
+  readonly visits = new VisitsController({
+    characters: this.characters,
+    walk: (ch, visit, dt) =>
+      this.withOwnSeatUnblocked(ch, () =>
+        updateVisit(ch, visit, dt, this.tileMap, this.blockedTiles),
+      ),
+    spotBeside: (ch, target) =>
+      this.withOwnSeatUnblocked(ch, () =>
+        spotBeside({ tileMap: this.tileMap, blockedTiles: this.blockedTiles }, target, {
+          from: { col: ch.tileCol, row: ch.tileRow },
+          taken: this.takenTiles({ except: ch.id, destinations: true }),
+        }),
+      ),
+    sendToSeat: (id) => this.sendToSeat(id),
+  });
+
+  /** The greeter becoming the tutorial's Guide: its walk to a seat, then the Guide taking its place. */
+  readonly handoff = new GreeterHandoff({
+    greeter: () => this.greeter,
+    freeSeats: () => [...this.seats].flatMap(([uid, seat]) => (seat.assigned ? [] : [uid])),
+    seat: (id) => this.seats.get(id),
+    pathTo: (ch, seat) => {
+      // The greeter holds no seat: unblock the one it walks to for the query.
+      const key = `${seat.seatCol},${seat.seatRow}`;
+      const blocked = this.blockedTiles.delete(key);
+      const path = findPath(
+        ch.tileCol,
+        ch.tileRow,
+        seat.seatCol,
+        seat.seatRow,
+        this.tileMap,
+        this.blockedTiles,
+      );
+      if (blocked) this.blockedTiles.add(key);
+      return path;
+    },
+  });
+  /** The agent that took the greeter's place (handoff), until the Intro closes:
+   *  the camera stays on it. */
+  private greeterStandInId: number | null = null;
 
   setAreaMappings(mappings: Record<string, string[]>): void {
     this.areaMappings = mappings;
@@ -109,6 +245,7 @@ export class OfficeState {
     this.layout = layout || createDefaultLayout();
     this.tileMap = layoutToTileMap(this.layout);
     this.seats = layoutToSeats(this.layout.furniture);
+    this.seatWorkstations = pairWorkstations(activeCatalog(), this.seats, this.layout.furniture);
     this.blockedTiles = getBlockedTiles(this.layout.furniture);
     this.furniture = layoutToFurnitureInstances(this.layout.furniture);
     this.walkableTiles = getWalkableTiles(this.tileMap, this.blockedTiles);
@@ -119,9 +256,12 @@ export class OfficeState {
   /** Rebuild all derived state from a new layout. Reassigns existing characters.
    *  @param shift Optional pixel shift to apply when grid expands left/up */
   rebuildFromLayout(layout: OfficeLayout, shift?: { col: number; row: number }): void {
+    // Any layout ends a Buildout under way: what it was building shows at once.
+    this.buildout.stop();
     this.layout = layout;
     this.tileMap = layoutToTileMap(layout);
     this.seats = layoutToSeats(layout.furniture);
+    this.seatWorkstations = pairWorkstations(activeCatalog(), this.seats, layout.furniture);
     this.blockedTiles = getBlockedTiles(layout.furniture);
     this.rebuildFurnitureInstances();
     this.walkableTiles = getWalkableTiles(this.tileMap, this.blockedTiles);
@@ -162,6 +302,17 @@ export class OfficeState {
         const seat = this.seats.get(ch.seatId)!;
         if (!seat.assigned) {
           seat.assigned = true;
+          const inGrid =
+            ch.tileCol >= 0 &&
+            ch.tileCol < layout.cols &&
+            ch.tileRow >= 0 &&
+            ch.tileRow < layout.rows;
+          if (ch.errands?.length && inGrid) {
+            // Away on a visit: keep it there; it re-paths on the new layout.
+            ch.path = [];
+            ch.moveProgress = 0;
+            continue;
+          }
           // Snap character to seat position
           ch.tileCol = seat.seatCol;
           ch.tileRow = seat.seatRow;
@@ -178,8 +329,8 @@ export class OfficeState {
 
     // Second pass: assign remaining characters to free seats
     for (const ch of this.characters.values()) {
-      if (ch.seatId) continue;
-      const seatId = this.findFreeSeat(ch.folderName);
+      if (ch.seatId || !takesSeat(ch)) continue;
+      const seatId = this.findFreeSeat(ch.directoryName);
       if (seatId) {
         this.seats.get(seatId)!.assigned = true;
         ch.seatId = seatId;
@@ -232,6 +383,49 @@ export class OfficeState {
 
     // Reconcile pets against the layout roster (handles editor add/remove)
     this.rebuildPetsFromLayout(layout);
+
+    this.keepGreeterStanding(shift);
+  }
+
+  /**
+   * The Intro's greeter through a layout change while it is up (another tab's
+   * save, an agent's edit over the MCP, an import): it moves with a grid grown
+   * left or up, and where its tile is no longer floor it can stand on (a wall,
+   * furniture, void, gone from the grid) or a character now stands there, it
+   * steps to the free walkable tile closest to it, and the Intro's camera
+   * follows. A greeter walking to a seat for the tutorial re-paths on its own.
+   */
+  private keepGreeterStanding(shift?: { col: number; row: number }): void {
+    const ch = this.greeter;
+    if (!ch) return;
+    if (shift && (shift.col !== 0 || shift.row !== 0)) {
+      ch.tileCol += shift.col;
+      ch.tileRow += shift.row;
+      ch.x += shift.col * TILE_SIZE;
+      ch.y += shift.row * TILE_SIZE;
+      ch.path = [];
+      ch.moveProgress = 0;
+      if (this.greeterHome) {
+        this.greeterHome = {
+          x: this.greeterHome.x + shift.col * TILE_SIZE,
+          y: this.greeterHome.y + shift.row * TILE_SIZE,
+        };
+      }
+    }
+    if (ch.path.length > 0) return;
+    const here = `${ch.tileCol},${ch.tileRow}`;
+    const standable =
+      this.walkableTiles.some((t) => t.col === ch.tileCol && t.row === ch.tileRow) &&
+      !this.takenTiles({}).has(here);
+    if (standable) return;
+    const spot = this.closestFreeWalkableTile(ch.tileCol, ch.tileRow);
+    if (!spot) return;
+    ch.tileCol = spot.col;
+    ch.tileRow = spot.row;
+    ch.x = spot.col * TILE_SIZE + TILE_SIZE / 2;
+    ch.y = spot.row * TILE_SIZE + TILE_SIZE / 2;
+    ch.moveProgress = 0;
+    this.greeterHome = { x: ch.x, y: ch.y };
   }
 
   /** Move a character to a random walkable tile */
@@ -267,19 +461,27 @@ export class OfficeState {
     return result;
   }
 
-  /** Collect every tile occupied by electronics furniture (PCs, monitors, etc.). */
-  private buildElectronicsTileSet(): Set<string> {
-    const out = new Set<string>();
-    for (const item of this.layout.furniture) {
-      const entry = getCatalogEntry(item.type);
-      if (!entry || entry.category !== 'electronics') continue;
-      for (let dr = 0; dr < entry.footprintH; dr++) {
-        for (let dc = 0; dc < entry.footprintW; dc++) {
-          out.add(`${item.col + dc},${item.row + dr}`);
-        }
-      }
+  /**
+   * The free seats a new agent may be given: every unassigned seat, except those
+   * whose workstation has a live PC shell (the user works there) while any other
+   * seat is free. Only the office's own picks go through this; a seat asked for
+   * by name (a resume's, launch_agent's) or assigned by hand ignores it.
+   */
+  private seatChoices(): string[] {
+    const free: string[] = [];
+    const shared: string[] = [];
+    for (const [uid, seat] of this.seats) {
+      if (seat.assigned) continue;
+      const piece = this.seatWorkstations.get(uid);
+      (piece !== undefined && this.pieces.hasShell(piece) ? shared : free).push(uid);
     }
-    return out;
+    return free.length > 0 ? free : shared;
+  }
+
+  /** The free seat closest to a tile (teammates beside their lead), by seatChoices. */
+  private closestSeatChoice(col: number, row: number): string | null {
+    const choices = new Set(this.seatChoices());
+    return closestFreeSeat(this.seats, col, row, (uid) => choices.has(uid));
   }
 
   /** Find the area label assigned to a seat's tile, or null. Public for e2e
@@ -295,44 +497,17 @@ export class OfficeState {
   }
 
   /**
-   * Does this seat face an electronics tile (PC, monitor)? Mirrors the
-   * forward-and-flanking scan used by furniture auto-state.
+   * Random-pick a seat from a candidate list, biased toward seats that have a
+   * PC of their own (see workstations.ts). Returns null when the list is empty.
    */
-  private isSeatFacingElectronics(seat: Seat, electronicsTiles: Set<string>): boolean {
-    const { dCol, dRow } = seatFacingOffset(seat.facingDir);
-    for (let d = 1; d <= AUTO_ON_FACING_DEPTH; d++) {
-      const tileCol = seat.seatCol + dCol * d;
-      const tileRow = seat.seatRow + dRow * d;
-      if (electronicsTiles.has(`${tileCol},${tileRow}`)) return true;
-      if (dCol !== 0) {
-        if (
-          electronicsTiles.has(`${tileCol},${tileRow - 1}`) ||
-          electronicsTiles.has(`${tileCol},${tileRow + 1}`)
-        ) {
-          return true;
-        }
-      } else if (
-        electronicsTiles.has(`${tileCol - 1},${tileRow}`) ||
-        electronicsTiles.has(`${tileCol + 1},${tileRow}`)
-      ) {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  /**
-   * Random-pick a seat from a candidate list, biased toward seats that face an
-   * electronics tile. Returns null when the candidate list is empty.
-   */
-  private pickFromSeats(seatUids: string[], electronicsTiles: Set<string>): string | null {
+  private pickFromSeats(seatUids: string[]): string | null {
     if (seatUids.length === 0) return null;
     const pcSeats: string[] = [];
     const otherSeats: string[] = [];
     for (const uid of seatUids) {
       const seat = this.seats.get(uid);
       if (!seat) continue;
-      if (this.isSeatFacingElectronics(seat, electronicsTiles)) {
+      if (this.seatWorkstations.has(uid)) {
         pcSeats.push(uid);
       } else {
         otherSeats.push(uid);
@@ -346,102 +521,121 @@ export class OfficeState {
   /**
    * 3-stage seat picker for top-level agents.
    *
-   *   Stage 1: If `folderName` is given and `areaMappings[folderName]` lists
+   *   Stage 1: If `directoryName` is given and `areaMappings[directoryName]` lists
    *            Area labels, prefer free seats whose tile is labeled with one
    *            of those areas.
    *   Stage 2: Prefer free seats whose tile has NO area label (unzoned).
    *   Stage 3: Any free seat.
    *
-   * Each stage routes through `pickFromSeats` for the PC-bias rule. Returns
-   * null only when every seat is already occupied. Passing `undefined`
+   * Each stage routes through `pickFromSeats` for the PC-bias rule, over
+   * `seatChoices` (a seat at a PC with a live PC shell only once no other is
+   * free). Returns null only when every seat is already occupied. Passing `undefined`
    * preserves pre-Areas single-stage behavior (skips Stage 1; Stage 2 picks
    * unzoned seats from a layout without `areaTiles`, which is every seat).
    */
-  private findFreeSeat(folderName?: string): string | null {
-    const electronicsTiles = this.buildElectronicsTileSet();
-    const freeSeats: string[] = [];
-    for (const [uid, seat] of this.seats) {
-      if (!seat.assigned) freeSeats.push(uid);
-    }
+  private findFreeSeat(directoryName?: string): string | null {
+    const freeSeats = this.seatChoices();
     if (freeSeats.length === 0) return null;
 
-    const areaLabels = folderName ? this.areaMappings[folderName] : undefined;
+    const areaLabels = directoryName ? this.areaMappings[directoryName] : undefined;
 
-    // Stage 1 — in-area seats for the folder's mapped Area labels.
+    // Stage 1 — in-area seats for the Directory's mapped Area labels.
     if (areaLabels && areaLabels.length > 0) {
       const wanted = new Set(areaLabels);
       const inArea = freeSeats.filter((uid) => {
         const label = this.seatZone(uid);
         return label !== null && wanted.has(label);
       });
-      const pick = this.pickFromSeats(inArea, electronicsTiles);
+      const pick = this.pickFromSeats(inArea);
       if (pick) return pick;
     }
 
     // Stage 2 — unzoned seats (no area label, or layout has no areas at all).
     const unzoned = freeSeats.filter((uid) => this.seatZone(uid) === null);
-    const pick2 = this.pickFromSeats(unzoned, electronicsTiles);
+    const pick2 = this.pickFromSeats(unzoned);
     if (pick2) return pick2;
 
     // Stage 3 — any free seat.
-    return this.pickFromSeats(freeSeats, electronicsTiles);
+    return this.pickFromSeats(freeSeats);
   }
 
-  /** Closest walkable tile to (col,row) not occupied by another character, or null. */
-  private closestFreeWalkableTile(col: number, row: number): { col: number; row: number } | null {
-    const occupied = new Set<string>();
+  /** The way a lead's sub-agents face: its seat's way (how it sits to work),
+   *  or, seatless, its own. Not its walking direction while it wanders, or
+   *  its helpers would spin with every step. */
+  private helperFacing(lead: Character | undefined): Direction | null {
+    if (!lead) return null;
+    const seat = lead.seatId ? this.seats.get(lead.seatId) : undefined;
+    return seat ? seat.facingDir : lead.dir;
+  }
+
+  /** Tiles taken, as `col,row` keys: every character's tile, except
+   *  character `except`'s; with `destinations`, the tile each is walking to
+   *  too; and `plus`, when given. */
+  private takenTiles(opts: { except?: number; destinations?: boolean; plus?: Tile }): Set<string> {
+    const taken = new Set<string>();
+    if (opts.plus) taken.add(`${opts.plus.col},${opts.plus.row}`);
     for (const ch of this.characters.values()) {
-      occupied.add(`${ch.tileCol},${ch.tileRow}`);
+      if (ch.id === opts.except) continue;
+      taken.add(`${ch.tileCol},${ch.tileRow}`);
+      if (!opts.destinations) continue;
+      const end = ch.path[ch.path.length - 1];
+      if (end) taken.add(`${end.col},${end.row}`);
     }
-    let best: { col: number; row: number } | null = null;
-    let bestDist = Infinity;
+    return taken;
+  }
+
+  /** The walkable tile not in `taken` with the lowest `score`, or null. The
+   *  first one found wins a tie. */
+  private closestTile(taken: Set<string>, score: (tile: Tile) => number): Tile | null {
+    let best: Tile | null = null;
+    let bestScore = Infinity;
     for (const tile of this.walkableTiles) {
-      if (occupied.has(`${tile.col},${tile.row}`)) continue;
-      const d = Math.abs(tile.col - col) + Math.abs(tile.row - row);
-      if (d < bestDist) {
+      if (taken.has(`${tile.col},${tile.row}`)) continue;
+      const d = score(tile);
+      if (d < bestScore) {
         best = tile;
-        bestDist = d;
+        bestScore = d;
       }
     }
     return best;
   }
 
-  /**
-   * Pick a diverse palette for a new agent based on currently active agents.
-   * First 6 agents each get a unique skin (random order). Beyond 6, skins
-   * repeat in balanced rounds with a random hue shift (≥45°).
-   */
-  private pickDiversePalette(): { palette: number; hueShift: number } {
-    // Count how many non-sub-agents use each base palette (0-5)
-    const paletteCount = getLoadedCharacterCount();
-    const counts = new Array(paletteCount).fill(0) as number[];
-    for (const ch of this.characters.values()) {
-      if (ch.isSubagent) continue;
-      if (ch.palette < paletteCount) counts[ch.palette]++;
-    }
-    return pickDiversePalette(paletteCount, counts);
+  /** Closest walkable tile to (col,row) not occupied by another character, or null. */
+  private closestFreeWalkableTile(col: number, row: number): Tile | null {
+    return this.closestTile(this.takenTiles({}), manhattanFrom({ col, row }));
+  }
+
+  /** The free walkable tile closest to `home` (the lead's seat) for helper
+   *  `ch`: not `home` itself, and not one another character stands on or is
+   *  walking to. */
+  private helperSpot(ch: Character, home: Tile): Tile | null {
+    return this.closestTile(
+      this.takenTiles({ except: ch.id, destinations: true, plus: home }),
+      ringsAround(home),
+    );
   }
 
   addAgent(
     id: number,
     preferredPalette?: number,
-    preferredHueShift?: number,
+    preferredRepeat?: number,
     preferredSeatId?: string,
     skipSpawnEffect?: boolean,
-    folderName?: string,
+    directoryName?: string,
     nearAgentId?: number,
   ): void {
     if (this.characters.has(id)) return;
 
     let palette: number;
-    let hueShift: number;
+    let repeat: number;
     if (preferredPalette !== undefined) {
       palette = preferredPalette;
-      hueShift = preferredHueShift ?? 0;
+      repeat = preferredRepeat ?? 0;
     } else {
-      const pick = this.pickDiversePalette();
-      palette = pick.palette;
-      hueShift = pick.hueShift;
+      // The server gave no look (core chooseLook: a random character, a repeat
+      // only once the whole cast is in).
+      const worn = [...this.characters.values()].filter((ch) => !ch.isSubagent);
+      ({ palette, repeat } = chooseLook({ paletteCount: getLoadedCharacterCount(), worn }));
     }
 
     // Try preferred seat first, then (for teammates) the seat closest to the
@@ -458,17 +652,17 @@ export class OfficeState {
       }
     }
     if (!seatId && anchorAt) {
-      seatId = closestFreeSeat(this.seats, anchorAt.col, anchorAt.row);
+      seatId = this.closestSeatChoice(anchorAt.col, anchorAt.row);
     }
     if (!seatId) {
-      seatId = this.findFreeSeat(folderName);
+      seatId = this.findFreeSeat(directoryName);
     }
 
     let ch: Character;
     if (seatId) {
       const seat = this.seats.get(seatId)!;
       seat.assigned = true;
-      ch = createCharacter(id, palette, seatId, seat, hueShift);
+      ch = createCharacter(id, palette, seatId, seat, repeat);
     } else {
       // No seats — teammates spawn beside their anchor, others at a random walkable tile
       let spawn = anchorAt ? this.closestFreeWalkableTile(anchorAt.col, anchorAt.row) : null;
@@ -478,15 +672,15 @@ export class OfficeState {
             ? this.walkableTiles[Math.floor(Math.random() * this.walkableTiles.length)]
             : { col: 1, row: 1 };
       }
-      ch = createCharacter(id, palette, null, null, hueShift);
+      ch = createCharacter(id, palette, null, null, repeat);
       ch.x = spawn.col * TILE_SIZE + TILE_SIZE / 2;
       ch.y = spawn.row * TILE_SIZE + TILE_SIZE / 2;
       ch.tileCol = spawn.col;
       ch.tileRow = spawn.row;
     }
 
-    if (folderName) {
-      ch.folderName = folderName;
+    if (directoryName) {
+      ch.directoryName = directoryName;
     }
     if (!skipSpawnEffect) {
       startMatrixEffect(ch, 'spawn');
@@ -495,27 +689,38 @@ export class OfficeState {
   }
 
   // ── Greeter ───────────────────────────────────────────────────
-  // The Intro is diegetic: a char_0 character stands near the office's
-  // bottom-left corner and "speaks" the tour through a DOM bubble
-  // (IntroBubble). It is not an agent — see the `greeter` field.
+  // The Intro is diegetic: a character (Byte, by id: see greeterPalette) stands in the middle of
+  // the office and "speaks" the tour through a DOM dialog box
+  // (IntroDialog). It is not an agent — see the `greeter` field.
 
-  /** Spawn the greeter near the office's bottom-left corner: target tile
-   *  GREETER_TILE_MARGIN in from the left and bottom edges, falling
-   *  back to the closest walkable tile when the target is a seat, furniture,
+  /** Spawn the greeter in the middle of the office: the centre of the box
+   *  round its walkable tiles, falling
+   *  back to the closest walkable tile when that is a seat, furniture,
    *  a wall, or VOID (seat tiles are in blockedTiles, so closestFreeWalkableTile
    *  covers every one of those). Idempotent; a remount mid-despawn (StrictMode)
    *  revives it. */
   spawnGreeter(): void {
     this.greeterCameraCancelled = false;
+    this.greeterCameraSnap = true;
+    this.greeterStandInId = null;
     if (this.greeter) {
       if (this.greeter.matrixEffect === 'despawn') startMatrixEffect(this.greeter, 'spawn');
       return;
     }
+    // The middle of the floor, not of the grid: a layout may keep rows of
+    // void around its rooms.
+    let [minCol, maxCol, minRow, maxRow] = [Infinity, -Infinity, Infinity, -Infinity];
+    for (const tile of this.walkableTiles) {
+      minCol = Math.min(minCol, tile.col);
+      maxCol = Math.max(maxCol, tile.col);
+      minRow = Math.min(minRow, tile.row);
+      maxRow = Math.max(maxRow, tile.row);
+    }
     const spawn = this.closestFreeWalkableTile(
-      GREETER_TILE_MARGIN,
-      this.layout.rows - 1 - GREETER_TILE_MARGIN,
+      Math.floor((minCol + maxCol + 1) / 2),
+      Math.floor((minRow + maxRow + 1) / 2),
     );
-    if (!spawn) return; // no walkable tile — IntroBubble falls back to a fixed panel
+    if (!spawn) return; // no walkable tile — the dialog speaks with no character
     const ch = createCharacter(GREETER_ID, 0, null, null, 0);
     ch.isGreeter = true;
     ch.state = CharacterState.IDLE;
@@ -527,6 +732,12 @@ export class OfficeState {
     ch.tileRow = spawn.row;
     startMatrixEffect(ch, 'spawn');
     this.greeter = ch;
+    this.greeterHome = { x: ch.x, y: ch.y };
+  }
+
+  /** Dress the greeter as a cast character (IntroDialog picks which). */
+  setGreeterPalette(palette: number): void {
+    if (this.greeter) this.greeter.palette = palette;
   }
 
   /** Start the greeter's despawn effect and release the greeter camera. The
@@ -535,13 +746,80 @@ export class OfficeState {
   despawnGreeter(): void {
     this.greeterCameraTarget = null;
     this.greeterCameraCancelled = false;
+    this.greeterStandInId = null;
+    this.handoff.cancel();
     if (!this.greeter || this.greeter.matrixEffect === 'despawn') return;
     startMatrixEffect(this.greeter, 'despawn');
   }
 
-  /** Per-frame update from the bubble overlay; ignored once the user panned. */
+  /** An agent the server announced joins the office. The tutorial's agent
+   *  (`nickname`), where this office's greeter sat for it, takes its seat and
+   *  its place: no spawn effect, one character throughout. */
+  addJoiningAgent(
+    id: number,
+    palette: number | undefined,
+    repeat: number | undefined,
+    seatId: string | undefined,
+    directoryName: string | undefined,
+    nickname: string | undefined,
+  ): void {
+    const taken = this.handoff.claim(nickname);
+    this.addAgent(
+      id,
+      palette,
+      repeat,
+      taken ?? seatId,
+      taken !== null ? true : undefined,
+      directoryName,
+    );
+    if (taken !== null) this.replaceGreeterWith(id);
+  }
+
+  /** The tutorial's agent joined where the greeter sat for it (handoff.claim):
+   *  it takes the greeter's place and pose, and the greeter is gone, with no
+   *  effect either way. */
+  replaceGreeterWith(id: number): void {
+    const ch = this.characters.get(id);
+    const greeter = this.greeter;
+    if (!ch || !greeter) return;
+    ch.x = greeter.x;
+    ch.y = greeter.y;
+    ch.tileCol = greeter.tileCol;
+    ch.tileRow = greeter.tileRow;
+    ch.dir = greeter.dir;
+    ch.state = greeter.state;
+    ch.path = greeter.path;
+    ch.moveProgress = greeter.moveProgress;
+    // Seated, it rests in the chair as an agent arriving there would. At rest,
+    // not mid-turn: its first idle status is then no turn ending, which would
+    // stand it up at once; its first turn has it typing where it sits.
+    if (ch.state === CharacterState.TYPE) {
+      ch.isActive = false;
+      restInChair(ch);
+    }
+    this.greeter = null;
+    this.greeterStandInId = id;
+  }
+
+  /** The Intro's speaker: the greeter, or the agent that took its place. */
+  greeterAnchor(): Character | null {
+    if (this.greeter) return this.greeter;
+    return this.greeterStandInId === null
+      ? null
+      : (this.characters.get(this.greeterStandInId) ?? null);
+  }
+
+  /** Per-frame update from the Intro's dialog; ignored once the user panned. */
   setGreeterCameraTarget(p: { x: number; y: number }): void {
     if (!this.greeterCameraCancelled) this.greeterCameraTarget = p;
+  }
+
+  /** Whether the camera should jump to the greeter target (true once per
+   *  spawn: the first frame it is applied), rather than drift there. */
+  takeGreeterCameraSnap(): boolean {
+    const snap = this.greeterCameraSnap;
+    this.greeterCameraSnap = false;
+    return snap;
   }
 
   /** Manual pan during the ask: stop re-centering until the next spawn. */
@@ -550,20 +828,92 @@ export class OfficeState {
     this.greeterCameraCancelled = true;
   }
 
+  /** Every manual pan (mouse, wheel, touch) takes the camera back from both
+   *  automatic drivers: character follow and the greeter's ask. */
+  breakCameraFollow(): void {
+    this.clearCameraTarget();
+    this.cancelGreeterCamera();
+  }
+
+  /** Have the camera follow an agent's character (letting go of any piece). */
+  followAgent(id: number): void {
+    this.cameraTarget = { kind: 'agent', id };
+  }
+
+  /** The camera follows nothing (the greeter's point, if any, takes over). */
+  clearCameraTarget(): void {
+    this.cameraTarget = null;
+  }
+
+  /** Select an agent's character and have the camera follow it — what a card
+   *  tap does to the office. No-op for an agent with no character. */
+  selectAndFollow(id: number): void {
+    if (!this.characters.has(id)) return;
+    this.selectedAgentId = id;
+    this.followAgent(id);
+  }
+
+  /** Have the camera centre on a piece of furniture — what a click on one does to
+   *  the office, as it does on a clicked character: the piece counterpart of
+   *  selectAndFollow, so no character stays selected or followed. */
+  followPiece(uid: string): void {
+    this.selectedAgentId = null;
+    this.cameraTarget = { kind: 'piece', uid };
+  }
+
+  /** Keep agent `id` out of sight, its spawn effect waiting (an agent another
+   *  launched: it appears as its launcher reaches its seat). */
+  holdSpawn(id: number): void {
+    const ch = this.characters.get(id);
+    if (ch && ch.matrixEffect === 'spawn') ch.spawnHeld = true;
+  }
+
+  /** Let a held agent appear: its spawn effect plays from the start. */
+  releaseSpawn(id: number): void {
+    const ch = this.characters.get(id);
+    if (ch) ch.spawnHeld = false;
+  }
+
+  /** The agent that owns `id`'s terminal: a sub-agent's parent, else itself. */
+  terminalOwnerOf(id: number): number {
+    return this.subagentMeta.get(id)?.parentAgentId ?? id;
+  }
+
   removeAgent(id: number): void {
     const ch = this.characters.get(id);
     if (!ch) return;
+    this.visits.forget(id);
     if (ch.matrixEffect === 'despawn') return; // already despawning
-    // Free seat and clear selection immediately
+    // Give the seat up at once: a departing character holds none, so nothing
+    // (a layout rebuild included) can mark it taken again during the effect.
     if (ch.seatId) {
       const seat = this.seats.get(ch.seatId);
       if (seat) seat.assigned = false;
+      ch.seatId = null;
     }
-    if (this.selectedAgentId === id) this.selectedAgentId = null;
-    if (this.cameraFollowId === id) this.cameraFollowId = null;
+    this.forgetSelection(id);
+    // Never shown (its launcher was still on its way): it just goes.
+    if (ch.spawnHeld) {
+      this.characters.delete(id);
+      return;
+    }
     // Start despawn animation instead of immediate delete
     startMatrixEffect(ch, 'despawn');
     ch.bubbleType = null;
+  }
+
+  /** Stop selecting and following a character that is leaving. */
+  private forgetSelection(id: number): void {
+    if (this.selectedAgentId === id) this.selectedAgentId = null;
+    if (this.cameraFollowId === id) this.cameraTarget = null;
+  }
+
+  /** The seat paired with a workstation piece (the chair in front of a PC), or null. */
+  seatOfPiece(pieceUid: string): string | null {
+    for (const [seatId, piece] of this.seatWorkstations) {
+      if (piece === pieceUid) return seatId;
+    }
+    return null;
   }
 
   /** Find seat uid at a given tile position, or null */
@@ -572,6 +922,46 @@ export class OfficeState {
       if (seat.seatCol === col && seat.seatRow === row) return uid;
     }
     return null;
+  }
+
+  /** Give an agent the server's look and seat (a reconnect's snapshot). The
+   *  seat is taken only when it exists and no one else sits there. */
+  syncAgent(agentId: number, palette?: number, repeat?: number, seatId?: string): void {
+    const ch = this.characters.get(agentId);
+    if (!ch) return;
+    if (palette !== undefined) {
+      ch.palette = palette;
+      ch.repeat = repeat ?? 0;
+    }
+    if (seatId !== undefined && seatId !== ch.seatId) {
+      const seat = this.seats.get(seatId);
+      if (seat && !seat.assigned) this.reassignSeat(agentId, seatId);
+    }
+  }
+
+  /** Give an agent the Worktree it runs in (or none); its sub-agents wear it too. */
+  setAgentWorktree(agentId: number, worktree: AgentWorktree | undefined): void {
+    for (const ch of this.characters.values()) {
+      if (ch.id === agentId || (ch.isSubagent && ch.parentAgentId === agentId)) {
+        ch.worktree = worktree;
+      }
+    }
+  }
+
+  /** Give an agent its Nickname (or none). */
+  setAgentNickname(agentId: number, nickname: string | undefined): void {
+    const ch = this.characters.get(agentId);
+    if (ch) ch.nickname = nickname;
+  }
+
+  /** Give an agent a new look (its character moved in the list); its sub-agents wear it too. */
+  setAgentLook(agentId: number, palette: number, repeat: number): void {
+    for (const ch of this.characters.values()) {
+      if (ch.id === agentId || (ch.isSubagent && ch.parentAgentId === agentId)) {
+        ch.palette = palette;
+        ch.repeat = repeat;
+      }
+    }
   }
 
   /** Reassign an agent from their current seat to a new seat */
@@ -624,7 +1014,7 @@ export class OfficeState {
     if (!teammate || !lead) return;
     const anchorAt = anchorTile(lead, this.seats);
     if (!anchorAt) return;
-    const target = closestFreeSeat(this.seats, anchorAt.col, anchorAt.row);
+    const target = this.closestSeatChoice(anchorAt.col, anchorAt.row);
     if (!target || target === teammate.seatId) return;
     const targetSeat = this.seats.get(target)!;
     const targetDist =
@@ -642,6 +1032,7 @@ export class OfficeState {
   sendToSeat(agentId: number): void {
     const ch = this.characters.get(agentId);
     if (!ch || !ch.seatId) return;
+    this.visits.drop(ch); // the user's word ends a visit (a Message show too)
     const seat = this.seats.get(ch.seatId);
     if (!seat) return;
     const path = this.withOwnSeatUnblocked(ch, () =>
@@ -678,12 +1069,48 @@ export class OfficeState {
       findPath(ch.tileCol, ch.tileRow, col, row, this.tileMap, this.blockedTiles),
     );
     if (path.length === 0) return false;
+    this.visits.drop(ch); // the user's word ends a visit (a Message show too)
     ch.path = path;
     ch.moveProgress = 0;
     ch.state = CharacterState.WALK;
     ch.frame = 0;
     ch.frameTimer = 0;
     return true;
+  }
+
+  /**
+   * Apply an agent's layout edit as a Buildout (`layoutLoaded.buildout`): the
+   * office takes `layout` at once (state, seats, walking — the edit is saved
+   * already), and SHOWS it building in from `origin` (buildout.ts: changes one
+   * by one outward, removals in matrix rain, within BUILDOUT_MAX_SEC), diffed
+   * against the layout it held until now — so an edit arriving mid-buildout
+   * builds from the last one's result. The builder's character, when this
+   * office shows it, walks to a spot beside the origin, faces it and works
+   * there for the build's length (after it gets there), then goes back to its
+   * desk; the build never waits for the walk. An edit with nothing visible to
+   * build (Areas only) just applies.
+   */
+  startBuildout(
+    layout: OfficeLayout,
+    buildout: LayoutBuildout,
+    shift?: { col: number; row: number },
+  ): void {
+    const before = this.layout;
+    this.rebuildFromLayout(layout, shift);
+    const plan = this.buildout.start(before, layout, buildout.origin, shift);
+    if (!plan) return;
+    this.rebuildFurnitureInstances();
+    this.visits.sendBuilder(buildout.agentId, plan.origin, plan.duration);
+  }
+
+  /** The layout as the office draws it now: the Buildout's frame, else the layout. */
+  shownLayout(): OfficeLayout {
+    return this.buildout.layout() ?? this.layout;
+  }
+
+  /** The tile map as the office draws it now (shownLayout's). */
+  shownTileMap(): TileTypeVal[][] {
+    return this.buildout.tileMap() ?? this.tileMap;
   }
 
   /** Create a sub-agent character with the parent's palette. Returns the sub-agent ID. */
@@ -694,26 +1121,37 @@ export class OfficeState {
     const id = this.nextSubagentId--;
     const parentCh = this.characters.get(parentAgentId);
     const palette = parentCh ? parentCh.palette : 0;
-    const hueShift = parentCh ? parentCh.hueShift : 0;
+    const repeat = parentCh ? parentCh.repeat : 0;
 
-    // Find the closest walkable tile to the parent, avoiding tiles occupied by other characters
-    const parentCol = parentCh ? parentCh.tileCol : 0;
-    const parentRow = parentCh ? parentCh.tileRow : 0;
-    let spawn = { col: parentCol, row: parentRow };
+    // Spawn on the free walkable tile closest to the parent's seat (or to the
+    // parent, when it has none) — where the helper will stay.
+    const home = anchorTile(parentCh, this.seats) ?? { col: 0, row: 0 };
+    let spawn = home;
     if (this.walkableTiles.length > 0) {
-      spawn = this.closestFreeWalkableTile(parentCol, parentRow) ?? this.walkableTiles[0];
+      spawn =
+        this.closestTile(this.takenTiles({ plus: home }), ringsAround(home)) ??
+        this.walkableTiles[0];
     }
 
-    const ch = createCharacter(id, palette, null, null, hueShift);
+    const ch = createCharacter(id, palette, null, null, repeat);
     ch.x = spawn.col * TILE_SIZE + TILE_SIZE / 2;
     ch.y = spawn.row * TILE_SIZE + TILE_SIZE / 2;
     ch.tileCol = spawn.col;
     ch.tileRow = spawn.row;
     // Face the same direction as the parent agent
-    if (parentCh) ch.dir = parentCh.dir;
+    ch.dir = this.helperFacing(parentCh) ?? ch.dir;
     ch.isSubagent = true;
     ch.parentAgentId = parentAgentId;
-    startMatrixEffect(ch, 'spawn');
+    // A sub-agent works on its parent's branch: same Worktree marker.
+    ch.worktree = parentCh?.worktree;
+    const spot = this.resyncSubagentSpots.get(key);
+    if (spot) {
+      // Re-created by a resync replay: it never left, so no spawn effect.
+      this.resyncSubagentSpots.delete(key);
+      Object.assign(ch, spot);
+    } else {
+      startMatrixEffect(ch, 'spawn');
+    }
     this.characters.set(id, ch);
 
     this.subagentIdMap.set(key, id);
@@ -746,8 +1184,32 @@ export class OfficeState {
     // Clean up tracking maps immediately so keys don't collide
     this.subagentIdMap.delete(key);
     this.subagentMeta.delete(id);
-    if (this.selectedAgentId === id) this.selectedAgentId = null;
-    if (this.cameraFollowId === id) this.cameraFollowId = null;
+    this.forgetSelection(id);
+  }
+
+  /**
+   * Drop every sub-agent at once, without despawn effects, ahead of a resync
+   * snapshot. The snapshot replays the spawns that are still live, and each
+   * comes back on the spot it left (see addSubagent); the rest were missed
+   * clears and don't return.
+   */
+  detachSubagentsForResync(): void {
+    this.resyncSubagentSpots.clear();
+    for (const [key, id] of this.subagentIdMap) {
+      const ch = this.characters.get(id);
+      if (ch && ch.matrixEffect !== 'despawn') {
+        const { x, y, tileCol, tileRow, dir } = ch;
+        this.resyncSubagentSpots.set(key, { x, y, tileCol, tileRow, dir });
+      }
+      if (ch?.seatId) {
+        const seat = this.seats.get(ch.seatId);
+        if (seat) seat.assigned = false;
+      }
+      this.characters.delete(id);
+      this.forgetSelection(id);
+    }
+    this.subagentIdMap.clear();
+    this.subagentMeta.clear();
   }
 
   /** Remove all sub-agents belonging to a parent agent */
@@ -773,8 +1235,7 @@ export class OfficeState {
           ch.bubbleType = null;
         }
         this.subagentMeta.delete(id);
-        if (this.selectedAgentId === id) this.selectedAgentId = null;
-        if (this.cameraFollowId === id) this.cameraFollowId = null;
+        this.forgetSelection(id);
         toRemove.push(key);
       }
     }
@@ -791,8 +1252,11 @@ export class OfficeState {
   setAgentActive(id: number, active: boolean): void {
     const ch = this.characters.get(id);
     if (ch) {
+      const turnEnded = !active && ch.isActive;
       ch.isActive = active;
-      if (!active) {
+      // Only a turn that just ended stands the agent up: one already at rest
+      // (restored, or told again on a reconnect) keeps resting.
+      if (turnEnded) {
         // Sentinel -1: signals turn just ended, skip next seat rest timer.
         // Prevents the WALK handler from setting a 2-4 min rest on arrival.
         ch.seatTimer = -1;
@@ -803,69 +1267,43 @@ export class OfficeState {
     }
   }
 
-  /** Rebuild furniture instances with auto-state applied (active agents turn electronics ON) */
-  private rebuildFurnitureInstances(): void {
-    // Collect tiles where active agents face desks
-    const autoOnTiles = new Set<string>();
-    for (const ch of this.characters.values()) {
-      if (!ch.isActive || !ch.seatId) continue;
-      const seat = this.seats.get(ch.seatId);
-      if (!seat) continue;
-      // Find the desk tile(s) the agent faces from their seat
-      const dCol =
-        seat.facingDir === Direction.RIGHT ? 1 : seat.facingDir === Direction.LEFT ? -1 : 0;
-      const dRow = seat.facingDir === Direction.DOWN ? 1 : seat.facingDir === Direction.UP ? -1 : 0;
-      // Check tiles in the facing direction (desk could be 1-3 tiles deep)
-      for (let d = 1; d <= AUTO_ON_FACING_DEPTH; d++) {
-        const tileCol = seat.seatCol + dCol * d;
-        const tileRow = seat.seatRow + dRow * d;
-        autoOnTiles.add(`${tileCol},${tileRow}`);
-      }
-      // Also check tiles to the sides of the facing direction (desks can be wide)
-      for (let d = 1; d <= AUTO_ON_SIDE_DEPTH; d++) {
-        const baseCol = seat.seatCol + dCol * d;
-        const baseRow = seat.seatRow + dRow * d;
-        if (dCol !== 0) {
-          // Facing left/right: check tiles above and below
-          autoOnTiles.add(`${baseCol},${baseRow - 1}`);
-          autoOnTiles.add(`${baseCol},${baseRow + 1}`);
-        } else {
-          // Facing up/down: check tiles left and right
-          autoOnTiles.add(`${baseCol - 1},${baseRow}`);
-          autoOnTiles.add(`${baseCol + 1},${baseRow}`);
-        }
-      }
-    }
+  /** Start an agent at rest: not working, and seated for a usual rest when it has a chair
+   *  (then it gets up and wanders); without one it stands at once. */
+  restAgent(id: number): void {
+    const ch = this.characters.get(id);
+    if (!ch) return;
+    ch.isActive = false;
+    if (ch.seatId && ch.state === CharacterState.TYPE) restInChair(ch);
+    else ch.seatTimer = 0;
+    this.rebuildFurnitureInstances();
+  }
 
-    if (autoOnTiles.size === 0) {
-      this.furniture = layoutToFurnitureInstances(this.layout.furniture);
+  /** The declared state a piece is drawn in now (its state rules' pick, e.g. a PC's
+   *  "on"), or null when it shows its usual sprite. */
+  pieceShownState(uid: string): string | null {
+    return this.shownStates.get(uid) ?? null;
+  }
+
+  /** Rebuild furniture instances, each piece in the state its rules say (a piece
+   *  with no art for that state keeps its usual sprite), animated states on the
+   *  current frame. */
+  private rebuildFurnitureInstances(shown = this.pieces.showingStates()): void {
+    this.shownStates = shown;
+    const placed = this.shownLayout().furniture;
+    if (shown.size === 0) {
+      this.furniture = layoutToFurnitureInstances(placed);
       return;
     }
 
-    // Build modified furniture list with auto-state and animation applied
     const animFrame = Math.floor(this.furnitureAnimTimer / FURNITURE_ANIM_INTERVAL_SEC);
-    const modifiedFurniture: PlacedFurniture[] = this.layout.furniture.map((item) => {
-      const entry = getCatalogEntry(item.type);
-      if (!entry) return item;
-      // Check if any tile of this furniture overlaps an auto-on tile
-      for (let dr = 0; dr < entry.footprintH; dr++) {
-        for (let dc = 0; dc < entry.footprintW; dc++) {
-          if (autoOnTiles.has(`${item.col + dc},${item.row + dr}`)) {
-            let onType = getOnStateType(item.type);
-            if (onType !== item.type) {
-              // Check if the on-state type has animation frames
-              const frames = getAnimationFrames(onType);
-              if (frames && frames.length > 1) {
-                const frameIdx = animFrame % frames.length;
-                onType = frames[frameIdx];
-              }
-              return { ...item, type: onType };
-            }
-            return item;
-          }
-        }
-      }
-      return item;
+    const modifiedFurniture: PlacedFurniture[] = placed.map((item) => {
+      const state = shown.get(item.uid);
+      if (!state) return item;
+      let type = getStateVariant(item.type, state);
+      if (!type || type === item.type) return item;
+      const frames = getAnimationFrames(type);
+      if (frames && frames.length > 1) type = frames[animFrame % frames.length];
+      return { ...item, type };
     });
 
     this.furniture = layoutToFurnitureInstances(modifiedFurniture);
@@ -1081,12 +1519,15 @@ export class OfficeState {
 
   setAgentContext(id: number, contextTokens: number, maxContextTokens: number): void {
     const ch = this.characters.get(id);
-    if (!ch) return;
+    if (!ch || contextUsedShare(contextTokens, maxContextTokens) === null) return;
     ch.contextTokens = contextTokens;
     ch.maxContextTokens = maxContextTokens;
+    ch.contextReported = true;
   }
 
   update(dt: number): void {
+    if (this.buildout.advance(dt)) this.rebuildFurnitureInstances();
+
     // Furniture animation cycling
     const prevFrame = Math.floor(this.furnitureAnimTimer / FURNITURE_ANIM_INTERVAL_SEC);
     this.furnitureAnimTimer += dt;
@@ -1097,22 +1538,47 @@ export class OfficeState {
 
     // The greeter materializes and dematerializes like anyone else, but runs
     // no FSM — it stands where it spawned for as long as the ask is up.
+    if (this.greeter) tickBlink(this.greeter, dt, false);
+    this.handoff.update(dt);
     if (this.greeter && advanceMatrixEffect(this.greeter, dt) === 'despawned') {
       this.greeter = null;
     }
 
     const toDelete: number[] = [];
     for (const ch of this.characters.values()) {
+      tickBlink(ch, dt, ch.state === CharacterState.TYPE);
       const effect = advanceMatrixEffect(ch, dt);
       if (effect !== 'none') {
         if (effect === 'despawned') toDelete.push(ch.id);
         continue; // skip normal FSM while the effect is (or just was) active
       }
 
-      // Temporarily unblock own seat so character can pathfind to it
-      this.withOwnSeatUnblocked(ch, () =>
-        updateCharacter(ch, dt, this.walkableTiles, this.seats, this.tileMap, this.blockedTiles),
-      );
+      if (ch.isSubagent) {
+        const lead = ch.parentAgentId !== null ? this.characters.get(ch.parentAgentId) : undefined;
+        // Helpers gather around the lead's seat, not the lead: an idle lead
+        // wanders, and its helpers should not trail it around the office.
+        const home = anchorTile(lead, this.seats) ?? null;
+        updateHelper(
+          ch,
+          dt,
+          home,
+          this.helperFacing(lead),
+          () => (home ? this.helperSpot(ch, home) : null),
+          this.tileMap,
+          this.blockedTiles,
+        );
+      } else if (!this.visits.step(ch, dt)) {
+        // On no errand: the usual FSM. Temporarily unblock own seat so
+        // character can pathfind to it
+        this.withOwnSeatUnblocked(ch, () =>
+          updateCharacter(ch, dt, this.walkableTiles, this.seats, this.tileMap, this.blockedTiles),
+        );
+      }
+
+      if (ch.saying) {
+        ch.saying.left -= dt;
+        if (ch.saying.left <= 0) ch.saying = null;
+      }
 
       // Tick bubble timer for waiting bubbles
       if (ch.bubbleType === 'waiting') {
@@ -1127,6 +1593,11 @@ export class OfficeState {
     for (const id of toDelete) {
       this.characters.delete(id);
     }
+
+    // A piece's state follows its facts as they change: a PC turns on when its agent
+    // sits down to work, not when the turn starts.
+    const shown = this.pieces.showingStates();
+    if (!sameMap(shown, this.shownStates)) this.rebuildFurnitureInstances(shown);
 
     // ── Pet FSM ────────────────────────────────────────────────
     for (const pet of this.pets) {
@@ -1149,12 +1620,12 @@ export class OfficeState {
    *  it is not in `characters`. */
   getPersistableSeats(): Record<
     number,
-    { palette: number; hueShift: number; seatId: string | null }
+    { palette: number; repeat: number; seatId: string | null }
   > {
-    const seats: Record<number, { palette: number; hueShift: number; seatId: string | null }> = {};
+    const seats: Record<number, { palette: number; repeat: number; seatId: string | null }> = {};
     for (const ch of this.characters.values()) {
       if (ch.isSubagent) continue;
-      seats[ch.id] = { palette: ch.palette, hueShift: ch.hueShift, seatId: ch.seatId };
+      seats[ch.id] = { palette: ch.palette, repeat: ch.repeat, seatId: ch.seatId };
     }
     return seats;
   }
@@ -1174,20 +1645,27 @@ export class OfficeState {
   getCharacterAt(worldX: number, worldY: number): number | null {
     const chars = Array.from(this.characters.values()).sort((a, b) => b.y - a.y);
     for (const ch of chars) {
-      // Skip characters that are despawning
-      if (ch.matrixEffect === 'despawn') continue;
-      // Character sprite is 16x24, anchored bottom-center
-      // Apply sitting offset to match visual position
-      const sittingOffset = ch.state === CharacterState.TYPE ? CHARACTER_SITTING_OFFSET_PX : 0;
-      const anchorY = ch.y + sittingOffset;
-      const left = ch.x - CHARACTER_HIT_HALF_WIDTH;
-      const right = ch.x + CHARACTER_HIT_HALF_WIDTH;
-      const top = anchorY - CHARACTER_HIT_HEIGHT;
-      const bottom = anchorY;
-      if (worldX >= left && worldX <= right && worldY >= top && worldY <= bottom) {
-        return ch.id;
-      }
+      if (characterHit(ch, worldX, worldY)) return ch.id;
     }
     return null;
   }
+
+  /** Is the Intro's greeter under this point? (It is no agent: hovered, never clicked.) */
+  greeterAt(worldX: number, worldY: number): boolean {
+    return this.greeter !== null && characterHit(this.greeter, worldX, worldY);
+  }
+}
+
+/** A character's hit box: its 16×24 sprite, anchored bottom-centre, lower while it
+ *  sits; none while it dematerializes. */
+function characterHit(ch: Character, worldX: number, worldY: number): boolean {
+  if (ch.matrixEffect === 'despawn' || ch.spawnHeld) return false;
+  const sittingOffset = ch.state === CharacterState.TYPE ? CHARACTER_SITTING_OFFSET_PX : 0;
+  const anchorY = ch.y + sittingOffset;
+  return (
+    worldX >= ch.x - CHARACTER_HIT_HALF_WIDTH &&
+    worldX <= ch.x + CHARACTER_HIT_HALF_WIDTH &&
+    worldY >= anchorY - CHARACTER_HIT_HEIGHT &&
+    worldY <= anchorY
+  );
 }

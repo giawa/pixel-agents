@@ -4,6 +4,7 @@ import * as path from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { PersistedAgent } from '../../core/src/schemas.js';
+import { removeTempDir } from './helpers/removeTempDir.js';
 
 // Mock os.homedir() so the adapter resolves to an isolated temp dir on every
 // platform. Overriding process.env.HOME is not portable: os.homedir() reads
@@ -25,7 +26,7 @@ describe('FileStateAdapter', () => {
   });
 
   afterEach(() => {
-    fs.rmSync(tempHome, { recursive: true, force: true });
+    removeTempDir(tempHome);
   });
 
   // ── Settings (shared config.json, per-namespace section) ────
@@ -42,15 +43,19 @@ describe('FileStateAdapter', () => {
 
     adapter.setSetting('pixel-agents.soundEnabled', false);
     adapter.setSetting('pixel-agents.lastSeenVersion', '1.3');
-    adapter.setSetting('pixel-agents.alwaysShowLabels', true);
+    adapter.setSetting('pixel-agents.agentLabel', { resting: { statuses: ['done'] } });
     adapter.setSetting('pixel-agents.watchAllSessions', true);
-    adapter.setSetting('pixel-agents.hooksInfoShown', true);
+    adapter.setSetting('pixel-agents.permissionMode', 'auto');
 
     expect(adapter.getSetting('pixel-agents.soundEnabled', true)).toBe(false);
     expect(adapter.getSetting('pixel-agents.lastSeenVersion', '')).toBe('1.3');
-    expect(adapter.getSetting('pixel-agents.alwaysShowLabels', false)).toBe(true);
+    // Read through the setting's parser: the parts, size and opacity it
+    // left out take their defaults.
+    expect(adapter.getSetting('pixel-agents.agentLabel', null)).toMatchObject({
+      resting: { statuses: ['done'] },
+      size: 'normal',
+    });
     expect(adapter.getSetting('pixel-agents.watchAllSessions', false)).toBe(true);
-    expect(adapter.getSetting('pixel-agents.hooksInfoShown', false)).toBe(true);
 
     // hooksEnabled is deliberately NOT an adapter key any more: it is
     // per-provider and machine-global, so the adapter ignores it and the
@@ -59,6 +64,19 @@ describe('FileStateAdapter', () => {
     expect(adapter.getSetting('pixel-agents.hooksEnabled', true)).toBe(true);
     setHooksEnabled('claude', false);
     expect(getHooksEnabled('claude')).toBe(false);
+    expect(adapter.getSetting('pixel-agents.permissionMode', 'ask')).toBe('auto');
+  });
+
+  it('defaults the Permission mode to auto and keeps it per-namespace', () => {
+    const vscode = new FileStateAdapter({ namespace: 'vscode' });
+    const standalone = new FileStateAdapter({ namespace: 'standalone' });
+
+    expect(standalone.getSetting('pixel-agents.permissionMode', 'skip')).toBe('auto');
+
+    standalone.setSetting('pixel-agents.permissionMode', 'skip');
+
+    expect(standalone.getSetting('pixel-agents.permissionMode', 'ask')).toBe('skip');
+    expect(vscode.getSetting('pixel-agents.permissionMode', 'skip')).toBe('auto');
   });
 
   it('vscode and standalone namespaces are isolated in config.json', () => {
@@ -129,9 +147,27 @@ describe('FileStateAdapter', () => {
     expect(adapter.loadAgents()).toEqual(agents);
   });
 
+  it('never saves over a state file it cannot read: a broken file is not an empty one', () => {
+    const file = path.join(tempHome, '.pixel-agents', 'standalone-state.json');
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, '{ "agents": [ broken');
+    const adapter = new FileStateAdapter({ namespace: 'standalone' });
+    expect(adapter.loadAgents()).toEqual([]);
+    adapter.saveCardOrder([3]);
+    expect(fs.readFileSync(file, 'utf-8')).toBe('{ "agents": [ broken');
+  });
+
+  it('drops a saved agent missing what restoring it needs', () => {
+    const file = path.join(tempHome, '.pixel-agents', 'standalone-state.json');
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const good = { id: 2, terminalName: 't', jsonlFile: '/a.jsonl', projectDir: '/p' };
+    fs.writeFileSync(file, JSON.stringify({ agents: [good, { id: 'x' }, null] }));
+    expect(new FileStateAdapter({ namespace: 'standalone' }).loadAgents()).toEqual([good]);
+  });
+
   it('writes state at ~/.pixel-agents/<namespace>-state.json', () => {
     const adapter = new FileStateAdapter({ namespace: 'vscode' });
-    adapter.saveSeats({ '1': { palette: 2, hueShift: 45 } });
+    adapter.saveSeats({ '1': { palette: 2, repeat: 45 } });
     const stateFile = path.join(tempHome, '.pixel-agents', 'vscode-state.json');
     expect(fs.existsSync(stateFile)).toBe(true);
   });
@@ -157,5 +193,27 @@ describe('FileStateAdapter', () => {
     adapter.saveAgents([{ id: 1, terminalName: 'x', jsonlFile: '/x.jsonl', projectDir: '/tmp' }]);
     expect(adapter.loadSeats()).toEqual({ '1': { palette: 3 } });
     expect(adapter.loadAgents()).toHaveLength(1);
+  });
+
+  it('keeps PC shells beside the agents, and reads back only well-formed ones', () => {
+    const adapter = new FileStateAdapter({ namespace: 'standalone' });
+    const shell = {
+      id: 1_000_000_001,
+      uid: 'pc',
+      furnitureType: 'PC_FRONT_OFF',
+      directoryName: 'proj',
+      cwd: '/p',
+    };
+    adapter.saveAgents([{ id: 1, terminalName: 'x', jsonlFile: '/x.jsonl', projectDir: '/tmp' }]);
+    adapter.savePcShells([shell]);
+    expect(adapter.loadPcShells()).toEqual([shell]);
+    expect(adapter.loadAgents()).toHaveLength(1);
+
+    // A hand-edited file: an agent's id, missing fields, a repeat, junk.
+    const file = path.join(tempHome, '.pixel-agents', 'standalone-state.json');
+    const state = JSON.parse(fs.readFileSync(file, 'utf8')) as Record<string, unknown>;
+    state.pcShells = [shell, { ...shell, id: 7 }, { id: 1_000_000_002, uid: 'pc' }, shell, 'x'];
+    fs.writeFileSync(file, JSON.stringify(state));
+    expect(adapter.loadPcShells()).toEqual([shell]);
   });
 });

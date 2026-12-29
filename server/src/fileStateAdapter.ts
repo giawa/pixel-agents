@@ -4,7 +4,7 @@
  * Settings (per adapter namespace) persist to
  *   ~/.pixel-agents/config.json  under keys "vscode" or "standalone".
  *
- * Agents + seats (per adapter) persist to
+ * Agents, seats, the card order and the live PC shells (per adapter) persist to
  *   ~/.pixel-agents/<namespace>-state.json
  *
  * Runtime visibility (which agents show in the office) is scope-controlled by the
@@ -18,10 +18,13 @@ import * as os from 'os';
 import * as path from 'path';
 
 import type { StateAdapter } from '../../core/src/adapter.js';
+import { parsePersistedPcShells, type PersistedPcShell } from '../../core/src/pcShells.js';
 import type { PersistedAgent } from '../../core/src/schemas.js';
+import { parsePersistedAgents } from './agentPersistence.js';
+import { parseCardOrder } from './cardOrder.js';
 import type { AdapterSettingKey, AdapterSettings, ConfigNamespace } from './configPersistence.js';
 import { ADAPTER_SETTING_KEYS, readConfig, writeConfig } from './configPersistence.js';
-import { LAYOUT_FILE_DIR } from './constants.js';
+import { PIXEL_AGENTS_DIR } from './constants.js';
 
 const ADAPTER_SETTING_KEY_SET: ReadonlySet<string> = new Set(ADAPTER_SETTING_KEYS);
 
@@ -33,10 +36,12 @@ function settingNameOf(key: string): AdapterSettingKey | null {
 
 interface AdapterState {
   agents: PersistedAgent[];
-  seats: Record<string, { palette?: number; hueShift?: number; seatId?: string }>;
+  seats: Record<string, { palette?: number; repeat?: number; seatId?: string }>;
+  cardOrder: number[];
+  pcShells: PersistedPcShell[];
 }
 
-const EMPTY_STATE: AdapterState = { agents: [], seats: {} };
+const EMPTY_STATE: AdapterState = { agents: [], seats: {}, cardOrder: [], pcShells: [] };
 
 export interface FileStateAdapterOptions {
   namespace: ConfigNamespace;
@@ -50,7 +55,7 @@ export class FileStateAdapter implements StateAdapter {
     this.namespace = options.namespace;
     this.stateFilePath = path.join(
       os.homedir(),
-      LAYOUT_FILE_DIR,
+      PIXEL_AGENTS_DIR,
       `${options.namespace}-state.json`,
     );
   }
@@ -80,42 +85,85 @@ export class FileStateAdapter implements StateAdapter {
   }
 
   saveAgents(agents: PersistedAgent[]): void {
-    const state = this.readState();
-    state.agents = agents;
-    this.writeState(state);
+    this.patchState({ agents });
   }
 
-  loadSeats(): Record<string, { palette?: number; hueShift?: number; seatId?: string }> {
+  loadSeats(): Record<string, { palette?: number; repeat?: number; seatId?: string }> {
     return this.readState().seats;
   }
 
-  saveSeats(seats: Record<string, { palette?: number; hueShift?: number; seatId?: string }>): void {
-    const state = this.readState();
-    state.seats = seats;
-    this.writeState(state);
+  saveSeats(seats: Record<string, { palette?: number; repeat?: number; seatId?: string }>): void {
+    this.patchState({ seats });
+  }
+
+  loadCardOrder(): number[] {
+    return this.readState().cardOrder;
+  }
+
+  saveCardOrder(order: number[]): void {
+    this.patchState({ cardOrder: order });
+  }
+
+  /** The live PC shells (standalone: terminal/pcShells.ts PcShellSaves). */
+  loadPcShells(): PersistedPcShell[] {
+    return this.readState().pcShells;
+  }
+
+  savePcShells(shells: PersistedPcShell[]): void {
+    this.patchState({ pcShells: shells });
   }
 
   // ── Internal state-file I/O ─────────────────────────────────
 
   private readState(): AdapterState {
+    return this.readStateFile() ?? { ...EMPTY_STATE };
+  }
+
+  /** The state file as it reads: each list checked, an agent missing what restoring
+   *  it needs dropped. Empty where there is no file; null where one is there but
+   *  cannot be read. */
+  private readStateFile(): AdapterState | null {
     try {
       if (!fs.existsSync(this.stateFilePath)) {
-        return { agents: [], seats: {} };
+        return { ...EMPTY_STATE };
       }
       const raw = fs.readFileSync(this.stateFilePath, 'utf-8');
-      const parsed = JSON.parse(raw) as Partial<AdapterState>;
+      const parsed = JSON.parse(raw) as Partial<Record<keyof AdapterState, unknown>>;
       return {
-        agents: Array.isArray(parsed.agents) ? (parsed.agents as PersistedAgent[]) : [],
+        agents: parsePersistedAgents(parsed.agents),
         seats:
           parsed.seats && typeof parsed.seats === 'object'
             ? (parsed.seats as AdapterState['seats'])
             : {},
+        cardOrder: parseCardOrder(parsed.cardOrder) ?? [],
+        pcShells: parsePersistedPcShells(parsed.pcShells),
       };
     } catch (err) {
       console.error('[Pixel Agents] Failed to read adapter state:', err);
-      return { ...EMPTY_STATE };
+      return null;
     }
   }
+
+  /** Read, change these fields, write back. A state file that is there but cannot be
+   *  read is not an empty one: nothing is written over it (every agent, the card order
+   *  and the PC shells would go with one save); it is kept for the user to look at. */
+  private patchState(patch: Partial<AdapterState>): void {
+    const current = this.readStateFile();
+    if (!current) {
+      if (!this.refusedBroken) {
+        this.refusedBroken = true;
+        console.error(
+          `[Pixel Agents] ${this.stateFilePath} cannot be read: not saving over it (fix or remove it).`,
+        );
+      }
+      return;
+    }
+    this.refusedBroken = false;
+    this.writeState({ ...current, ...patch });
+  }
+
+  /** A broken state file was already reported (once until it reads again). */
+  private refusedBroken = false;
 
   private writeState(state: AdapterState): void {
     const dir = path.dirname(this.stateFilePath);

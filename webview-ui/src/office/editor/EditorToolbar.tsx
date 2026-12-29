@@ -1,10 +1,12 @@
 import type { CSSProperties } from 'react';
 import { useEffect, useMemo, useState } from 'react';
 
+import type { SectionKind } from '../../../../core/src/layout/sections.js';
 import { Button } from '../../components/ui/Button.js';
 import { ColorPicker } from '../../components/ui/ColorPicker.js';
 import { Dropdown, DropdownItem } from '../../components/ui/Dropdown.js';
 import { ItemSelect } from '../../components/ui/ItemSelect.js';
+import { PixelText } from '../../components/ui/PixelText.js';
 import type { ColorValue } from '../../components/ui/types.js';
 import { VisualColorPicker } from '../../components/VisualColorPicker.js';
 import {
@@ -13,6 +15,7 @@ import {
   EMPTY_SPRITE_THUMBNAIL_BG,
   PET_THUMB_SCALE_MARGIN,
   PET_THUMB_ZOOM,
+  WALL_SET_LABELS,
 } from '../../constants.js';
 import { getColorizedSprite } from '../colorize.js';
 import { getColorizedFloorSprite, getFloorPatternCount, hasFloorSprites } from '../floorTiles.js';
@@ -29,9 +32,17 @@ import {
 } from '../sprites/carpetTiles.js';
 import { getPetName, getPetSprites } from '../sprites/petSpriteData.js';
 import { getCachedSprite } from '../sprites/spriteCache.js';
-import type { AreaDefinition, CarpetTile, SpriteData, TileType as TileTypeVal } from '../types.js';
+import type {
+  AreaDefinition,
+  CarpetTile,
+  OfficeLayout,
+  SpriteData,
+  TileType as TileTypeVal,
+} from '../types.js';
 import { EditTool } from '../types.js';
-import { getWallSetCount, getWallSetPreviewSprite } from '../wallTiles.js';
+import { getWallSetCount, getWallSetPreviewSprites } from '../wallTiles.js';
+import { sectionKindOf } from './editorState.js';
+import { LayoutFileMenu } from './LayoutFileMenu.js';
 
 /** Synthetic category id used to show the carpet sub-panel inside the Furniture tab. */
 const CARPET_CATEGORY_ID = '__carpet__' as const;
@@ -47,6 +58,8 @@ interface EditorToolbarProps {
   floorColor: ColorValue;
   wallColor: ColorValue;
   selectedWallSet: number;
+  /** Tiles the Floor / Walls Select tool has picked (0 = none). */
+  pickedSectionTiles: number;
   onToolChange: (tool: EditTool) => void;
   onTileTypeChange: (type: TileTypeVal) => void;
   onFloorColorChange: (color: ColorValue) => void;
@@ -56,6 +69,8 @@ interface EditorToolbarProps {
   /** Color applied to newly placed furniture (tints the palette + ghost). */
   pickedFurnitureColor: ColorValue | null;
   onPickedFurnitureColorChange: (color: ColorValue | null) => void;
+  /** Arm/disarm the colour-only eyedropper offered by the colour sliders. */
+  onColorPickToggle: () => void;
   onFurnitureTypeChange: (type: string) => void;
   loadedAssets?: LoadedAssetData;
   activePetTypes: number[];
@@ -71,16 +86,22 @@ interface EditorToolbarProps {
   // Area state + handlers
   areas: AreaDefinition[];
   selectedAreaLabel: string | null;
-  workspaceFolders: { name: string; path: string }[];
-  /** Whether the Areas tool is offered (layout has areas OR some folder is mappable). */
+  directories: { name: string; path: string }[];
+  /** Whether the Areas tool is offered (layout has areas OR some Directory is mappable). */
   areasAvailable: boolean;
+  /** Extra classes on the panel (App's open / close animation). */
+  className?: string;
   areaMappings: Record<string, string[]>;
   onSelectArea: (label: string | null) => void;
   onAddArea: (label: string, color: string) => void;
   onRemoveArea: (label: string) => void;
   onRenameArea: (oldLabel: string, newLabel: string) => void;
   onAreaColorChange: (label: string, color: string) => void;
-  onAreaMappingChange: (folderName: string, areaLabel: string, action: 'add' | 'remove') => void;
+  onAreaMappingChange: (directoryName: string, areaLabel: string, action: 'add' | 'remove') => void;
+  /** The layout on screen, for Export Layout. */
+  getLayout: () => OfficeLayout;
+  /** Applies a layout file the browser's picker chose (Import Layout). */
+  onImportLayout: (file: File) => void;
 }
 
 const THUMB_ZOOM = 2;
@@ -96,6 +117,7 @@ export function EditorToolbar({
   floorColor,
   wallColor,
   selectedWallSet,
+  pickedSectionTiles,
   onToolChange,
   onTileTypeChange,
   onFloorColorChange,
@@ -104,6 +126,7 @@ export function EditorToolbar({
   onSelectedFurnitureColorChange,
   pickedFurnitureColor,
   onPickedFurnitureColorChange,
+  onColorPickToggle,
   onFurnitureTypeChange,
   loadedAssets,
   activePetTypes,
@@ -117,7 +140,7 @@ export function EditorToolbar({
   onCarpetAccentColorChange,
   areas,
   selectedAreaLabel,
-  workspaceFolders,
+  directories,
   areasAvailable,
   areaMappings,
   onSelectArea,
@@ -126,6 +149,9 @@ export function EditorToolbar({
   onRenameArea,
   onAreaColorChange,
   onAreaMappingChange,
+  getLayout,
+  onImportLayout,
+  className = '',
 }: EditorToolbarProps) {
   const [activeCategory, setActiveCategory] = useState<FurniturePanelCategory>('desks');
   const [showColor, setShowColor] = useState(false);
@@ -170,8 +196,18 @@ export function EditorToolbar({
 
   const thumbSize = 42; // 2x for items
 
-  const isFloorActive = activeTool === EditTool.TILE_PAINT || activeTool === EditTool.EYEDROPPER;
-  const isWallActive = activeTool === EditTool.WALL_PAINT;
+  const isFloorActive =
+    activeTool === EditTool.TILE_PAINT ||
+    activeTool === EditTool.EYEDROPPER ||
+    activeTool === EditTool.FLOOR_SECTION;
+  const isWallActive =
+    activeTool === EditTool.WALL_PAINT ||
+    activeTool === EditTool.WALL_PICK ||
+    activeTool === EditTool.WALL_SECTION;
+  // The Select tools are for restyling, so their sliders are always out.
+  const sectionKind = sectionKindOf(activeTool);
+  const isFloorSection = sectionKind === 'floor';
+  const isWallSection = sectionKind === 'wall';
   const isEraseActive = activeTool === EditTool.ERASE;
   const isCarpetActive =
     activeTool === EditTool.CARPET_PAINT || activeTool === EditTool.CARPET_PICK;
@@ -180,8 +216,12 @@ export function EditorToolbar({
   const isFurnitureActive =
     activeTool === EditTool.FURNITURE_PLACE ||
     activeTool === EditTool.FURNITURE_PICK ||
+    // Colour eyedropper armed from the new-furniture sliders: this panel holds
+    // them, so it has to stay open while the user goes to click an item.
+    (activeTool === EditTool.COLOR_PICK && !selectedFurnitureUid) ||
     isCarpetActive;
   const isPetsActive = activeTool === EditTool.PETS;
+  const isColorPicking = activeTool === EditTool.COLOR_PICK;
   const carpetVariantCount = getCarpetSetCount();
 
   /**
@@ -232,7 +272,9 @@ export function EditorToolbar({
   };
 
   return (
-    <div className="absolute bottom-76 left-10 z-10 pixel-panel p-4 flex flex-col-reverse gap-4 max-w-[calc(100vw-20px)]">
+    <div
+      className={`absolute bottom-76 left-10 z-10 pixel-panel p-4 flex flex-col-reverse gap-4 max-w-[calc(100vw-20px)] ${className}`}
+    >
       {/* Tool row — at the bottom */}
       <div className="flex gap-4 flex-wrap">
         <Button
@@ -280,34 +322,35 @@ export function EditorToolbar({
         <Button
           variant={isEraseActive ? 'active' : 'default'}
           size="md"
+          icon="erase"
+          aria-label="Erase"
           onClick={() => onToolChange(EditTool.ERASE)}
           title="Erase tiles to void"
-        >
-          Erase
-        </Button>
+        />
+        <LayoutFileMenu getLayout={getLayout} onImportFile={onImportLayout} />
       </div>
 
       {/* Sub-panel: Floor tiles — stacked bottom-to-top via column-reverse */}
       {isFloorActive && (
-        <div className="flex flex-col-reverse gap-4">
-          {/* Color toggle + Pick — just above tool row */}
+        <div className="fade-stagger flex flex-col-reverse gap-4">
+          {/* Copy + Color toggle — just above tool row */}
           <div className="flex gap-4 items-center">
             <Button
               variant={activeTool === EditTool.EYEDROPPER ? 'active' : 'ghost'}
               size="sm"
               onClick={() => onToolChange(EditTool.EYEDROPPER)}
-              title="Pick floor pattern + color from existing tile"
+              title="Copy floor pattern + color from existing tile"
             >
-              Pick
+              Copy
             </Button>
-            <Button
-              variant={showColor ? 'active' : 'ghost'}
-              size="sm"
-              onClick={() => setShowColor((v) => !v)}
-              title="Adjust floor color"
-            >
-              Color
-            </Button>
+            <SectionToolButtons
+              what="floor"
+              active={isFloorSection}
+              showColor={showColor}
+              onToggleColor={() => setShowColor((v) => !v)}
+              onSelect={() => onToolChange(EditTool.FLOOR_SECTION)}
+              pickedTiles={pickedSectionTiles}
+            />
           </div>
 
           {/* Floor pattern horizontal carousel — below the color controls */}
@@ -335,23 +378,33 @@ export function EditorToolbar({
           </div>
 
           {/* Color controls (collapsible) — at the top, above the previews. */}
-          {showColor && <TileColorBox value={floorColor} onChange={onFloorColorChange} />}
+          {(showColor || isFloorSection) && (
+            <TileColorBox value={floorColor} onChange={onFloorColorChange} />
+          )}
         </div>
       )}
 
       {/* Sub-panel: Wall — stacked bottom-to-top via column-reverse */}
       {isWallActive && (
-        <div className="flex flex-col-reverse gap-4">
-          {/* Color toggle — just above tool row */}
+        <div className="fade-stagger flex flex-col-reverse gap-4">
+          {/* Copy + Color toggle — just above tool row */}
           <div className="flex gap-4 items-center">
             <Button
-              variant={showWallColor ? 'active' : 'default'}
+              variant={activeTool === EditTool.WALL_PICK ? 'active' : 'ghost'}
               size="sm"
-              onClick={() => setShowWallColor((v) => !v)}
-              title="Adjust wall color"
+              onClick={() => onToolChange(EditTool.WALL_PICK)}
+              title="Copy wall kind + color from an existing wall"
             >
-              Color
+              Copy
             </Button>
+            <SectionToolButtons
+              what="wall"
+              active={isWallSection}
+              showColor={showWallColor}
+              onToggleColor={() => setShowWallColor((v) => !v)}
+              onSelect={() => onToolChange(EditTool.WALL_SECTION)}
+              pickedTiles={pickedSectionTiles}
+            />
           </div>
 
           {/* Wall set picker — horizontal carousel, below the color controls */}
@@ -360,25 +413,23 @@ export function EditorToolbar({
               {Array.from({ length: getWallSetCount() }, (_, i) => (
                 <ItemSelect
                   key={i}
-                  width={32}
+                  width={64}
                   height={64}
                   selected={selectedWallSet === i}
                   onClick={() => onWallSetChange(i)}
-                  title={`Wall ${i + 1}`}
+                  title={WALL_SET_LABELS[i] ?? `Wall ${i + 1}`}
                   deps={[i, wallColor]}
                   draw={(ctx, w, h) => {
-                    const sprite = getWallSetPreviewSprite(i);
-                    if (!sprite) {
+                    const run = getWallSetPreviewSprites(i, wallColor);
+                    if (!run) {
                       ctx.fillStyle = CANVAS_FALLBACK_TILE_COLOR;
                       ctx.fillRect(0, 0, w, h);
                       return;
                     }
-                    const cacheKey = `wall-preview-${i}-${wallColor.h}-${wallColor.s}-${wallColor.b}-${wallColor.c}`;
-                    const colorized = getColorizedSprite(cacheKey, sprite, {
-                      ...wallColor,
-                      colorize: true,
+                    run.forEach((sprite, k) => {
+                      const piece = getCachedSprite(sprite, THUMB_ZOOM);
+                      ctx.drawImage(piece, k * piece.width, h - piece.height);
                     });
-                    ctx.drawImage(getCachedSprite(colorized, THUMB_ZOOM), 0, 0);
                   }}
                 />
               ))}
@@ -386,13 +437,15 @@ export function EditorToolbar({
           )}
 
           {/* Color controls (collapsible) — at the top, above the previews. */}
-          {showWallColor && <TileColorBox value={wallColor} onChange={onWallColorChange} />}
+          {(showWallColor || isWallSection) && (
+            <TileColorBox value={wallColor} onChange={onWallColorChange} />
+          )}
         </div>
       )}
 
       {/* Sub-panel: Pets — thumbnail grid above tool row */}
       {isPetsActive && petCount > 0 && (
-        <div className="flex flex-col-reverse gap-4">
+        <div className="fade-stagger flex flex-col-reverse gap-4">
           <div className="carousel" data-testid="pets-carousel">
             {Array.from({ length: petCount }, (_, i) => {
               const sprites = getPetSprites(i);
@@ -428,7 +481,7 @@ export function EditorToolbar({
 
       {/* Sub-panel: Areas — Add row + card list */}
       {isAreasActive && (
-        <div className="flex flex-col-reverse gap-4 pb-2">
+        <div className="fade-stagger flex flex-col-reverse gap-4 pb-2">
           <AreaAddRow areas={areas} onAddArea={onAddArea} />
           <div className="text-xs text-text-muted px-4 leading-none">
             Paint areas on the map, then assign workspace folders. Agents will sit in their folder's
@@ -448,7 +501,7 @@ export function EditorToolbar({
                   onRename={(newLabel) => onRenameArea(area.label, newLabel)}
                   onRemove={() => onRemoveArea(area.label)}
                   onColorChange={(c) => onAreaColorChange(area.label, c)}
-                  workspaceFolders={workspaceFolders}
+                  directories={directories}
                   areaMappings={areaMappings}
                   onAreaMappingChange={onAreaMappingChange}
                 />
@@ -460,8 +513,8 @@ export function EditorToolbar({
 
       {/* Sub-panel: Furniture — stacked bottom-to-top via column-reverse */}
       {isFurnitureActive && (
-        <div className="flex flex-col-reverse gap-4">
-          {/* Category tabs + contextual Pick button — just above tool row */}
+        <div className="fade-stagger flex flex-col-reverse gap-4">
+          {/* Category tabs + contextual Copy button — just above tool row */}
           <div className="flex gap-4 flex-wrap items-center">
             {getActiveCategories().map((cat) => (
               <Button
@@ -493,31 +546,6 @@ export function EditorToolbar({
               </Button>
             )}
             <div className="w-[1px] h-14 bg-white/15 mx-2 shrink-0" />
-            {activeCategory === CARPET_CATEGORY_ID ? (
-              <Button
-                variant={activeTool === EditTool.CARPET_PICK ? 'active' : 'ghost'}
-                size="sm"
-                onClick={() =>
-                  onToolChange(
-                    activeTool === EditTool.CARPET_PICK
-                      ? EditTool.CARPET_PAINT
-                      : EditTool.CARPET_PICK,
-                  )
-                }
-                title="Pick carpet variant + colors from existing tile (P)"
-              >
-                Pick
-              </Button>
-            ) : (
-              <Button
-                variant={activeTool === EditTool.FURNITURE_PICK ? 'active' : 'ghost'}
-                size="sm"
-                onClick={() => onToolChange(EditTool.FURNITURE_PICK)}
-                title="Pick furniture type from placed item"
-              >
-                Pick
-              </Button>
-            )}
             {/* Color toggle — available across the whole Furniture tab. Carpet
                 edits main+accent; other categories edit the new-furniture color. */}
             <Button
@@ -540,6 +568,33 @@ export function EditorToolbar({
             >
               Color
             </Button>
+            {/* Copy — the eyedropper tools, named for what they do: take the
+                settings off something already placed. */}
+            {activeCategory === CARPET_CATEGORY_ID ? (
+              <Button
+                variant={activeTool === EditTool.CARPET_PICK ? 'active' : 'ghost'}
+                size="sm"
+                onClick={() =>
+                  onToolChange(
+                    activeTool === EditTool.CARPET_PICK
+                      ? EditTool.CARPET_PAINT
+                      : EditTool.CARPET_PICK,
+                  )
+                }
+                title="Copy carpet variant + colors from existing tile (P)"
+              >
+                Copy
+              </Button>
+            ) : (
+              <Button
+                variant={activeTool === EditTool.FURNITURE_PICK ? 'active' : 'ghost'}
+                size="sm"
+                onClick={() => onToolChange(EditTool.FURNITURE_PICK)}
+                title="Copy furniture type from placed item"
+              >
+                Copy
+              </Button>
+            )}
           </div>
 
           {/* Carpet sub-panel: variant carousel + compact color controls.
@@ -571,7 +626,7 @@ export function EditorToolbar({
               {/* Compact Main/Accent pickers — collapsible, at the top.
                   Each is a swatch + hex that opens its picker popup on click. */}
               {showCarpetColor && (
-                <div className="flex gap-8 ml-2 mb-6 -mt-6">
+                <div className="fade-stagger flex gap-8 ml-2 mb-6 -mt-6">
                   <div className="flex flex-col gap-2">
                     <span className="text-xs uppercase tracking-[0.08em] text-text-muted">
                       Main
@@ -631,46 +686,97 @@ export function EditorToolbar({
               value={pickedFurnitureColor ?? DEFAULT_FURNITURE_COLOR}
               onChange={onPickedFurnitureColorChange}
               showColorizeToggle
+              onCopy={onColorPickToggle}
+              copyActive={isColorPicking}
               onReset={() => onPickedFurnitureColorChange(null)}
             />
           )}
         </div>
       )}
 
-      {/* Selected furniture color panel — shows when any placed furniture item is selected */}
+      {/* Selected furniture color panel — shows when any placed furniture item
+          is selected. Selecting an item is already the deliberate act, so the
+          sliders open straight away rather than behind a Color toggle, and
+          restoring the original sprite is the picker's own Reset (same control
+          the new-furniture picker offers). */}
       {selectedFurnitureUid && (
-        <div className="flex flex-col-reverse gap-4">
-          <div className="flex gap-4 items-center">
-            <Button
-              variant={showFurnitureColor ? 'active' : 'default'}
-              size="sm"
-              onClick={() => setShowFurnitureColor((v) => !v)}
-              title="Adjust selected furniture color"
-            >
-              Color
-            </Button>
-            {selectedFurnitureColor && (
-              <Button
-                variant="ghost"
-                size="sm"
-                onClick={() => onSelectedFurnitureColorChange(null)}
-                title="Remove color (restore original)"
-              >
-                Clear
-              </Button>
-            )}
-          </div>
-          {showFurnitureColor && (
-            <ColorPicker
-              value={effectiveColor}
-              onChange={onSelectedFurnitureColorChange}
-              showColorizeToggle
-            />
-          )}
-        </div>
+        <ColorPicker
+          value={effectiveColor}
+          onChange={onSelectedFurnitureColorChange}
+          showColorizeToggle
+          onCopy={onColorPickToggle}
+          copyActive={isColorPicking}
+          onReset={() => onSelectedFurnitureColorChange(null)}
+        />
       )}
     </div>
   );
+}
+
+/** The Select and Color buttons' hover titles, per panel. */
+const SECTION_TOOL_TITLES: Record<SectionKind, { select: string; color: string }> = {
+  floor: {
+    select:
+      'Select a floor section (touching tiles of one pattern and color) to restyle it all at once',
+    color: 'Adjust floor color',
+  },
+  wall: {
+    select:
+      'Select a wall section (touching walls of one kind and color) to restyle it all at once',
+    color: 'Adjust wall color',
+  },
+};
+
+/**
+ * The Floor / Walls panel's Select button, then its Color toggle while the
+ * Select tool is not out (its sliders are always out then), or the Select
+ * tool's prompt while it is.
+ */
+function SectionToolButtons({
+  what,
+  active,
+  showColor,
+  onToggleColor,
+  onSelect,
+  pickedTiles,
+}: {
+  what: SectionKind;
+  active: boolean;
+  showColor: boolean;
+  onToggleColor: () => void;
+  onSelect: () => void;
+  pickedTiles: number;
+}) {
+  const titles = SECTION_TOOL_TITLES[what];
+  return (
+    <>
+      <Button
+        variant={active ? 'active' : 'ghost'}
+        size="sm"
+        onClick={onSelect}
+        title={titles.select}
+      >
+        Select
+      </Button>
+      {!active && (
+        <Button
+          variant={showColor ? 'active' : 'ghost'}
+          size="sm"
+          onClick={onToggleColor}
+          title={titles.color}
+        >
+          Color
+        </Button>
+      )}
+      {active && <SectionHint tiles={pickedTiles} what={what} />}
+    </>
+  );
+}
+
+/** The Select tool's prompt, shown until a section is picked. */
+function SectionHint({ tiles, what }: { tiles: number; what: SectionKind }) {
+  if (tiles > 0) return null;
+  return <span className="text-sm text-text-muted">Click a {what} to select its section</span>;
 }
 
 /**
@@ -689,7 +795,7 @@ function TileColorBox({
 }) {
   const contrastFill = ((value.c + 100) / 200) * 100;
   return (
-    <div className="flex flex-col gap-4 py-8 px-10 bg-bg-dark border-2 border-border rounded-none">
+    <div className="fade-stagger flex flex-col gap-4 py-8 px-10 bg-bg-dark border-2 border-border rounded-none">
       <div className="flex items-center gap-8">
         <span className="text-sm text-text-muted w-64 shrink-0">Color</span>
         <VisualColorPicker value={value} onChange={onChange} />
@@ -705,7 +811,7 @@ function TileColorBox({
           className="pixel-range flex-1 min-w-0"
           style={{ '--range-fill': `${contrastFill}%` } as CSSProperties}
         />
-        <span className="text-sm text-text w-44 text-right shrink-0 tabular-nums">{value.c}</span>
+        <PixelText text={String(value.c)} className="text-sm text-text w-44 justify-end shrink-0" />
       </div>
     </div>
   );
@@ -758,7 +864,7 @@ function AreaCard({
   onRename,
   onRemove,
   onColorChange,
-  workspaceFolders,
+  directories,
   areaMappings,
   onAreaMappingChange,
 }: {
@@ -768,9 +874,9 @@ function AreaCard({
   onRename: (newLabel: string) => void;
   onRemove: () => void;
   onColorChange: (color: string) => void;
-  workspaceFolders: { name: string; path: string }[];
+  directories: { name: string; path: string }[];
   areaMappings: Record<string, string[]>;
-  onAreaMappingChange: (folderName: string, areaLabel: string, action: 'add' | 'remove') => void;
+  onAreaMappingChange: (directoryName: string, areaLabel: string, action: 'add' | 'remove') => void;
 }) {
   const [renaming, setRenaming] = useState(false);
   const [renameDraft, setRenameDraft] = useState(area.label);
@@ -784,8 +890,8 @@ function AreaCard({
     [areaMappings, area.label],
   );
   const availableFolders = useMemo(
-    () => workspaceFolders.filter((f) => !mappedFolders.includes(f.name)),
-    [workspaceFolders, mappedFolders],
+    () => directories.filter((f) => !mappedFolders.includes(f.name)),
+    [directories, mappedFolders],
   );
 
   const commitRename = () => {

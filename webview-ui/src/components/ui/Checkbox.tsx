@@ -1,16 +1,49 @@
+import type { ReactNode } from 'react';
+
 interface CheckboxProps {
   checked: boolean;
   onChange: () => void;
-  label: string;
+  label: ReactNode;
   className?: string;
-  disabled?: boolean;
+  /** `row` (default): a full-width settings row, box on the right. `inline`: box then
+   *  label, in the surrounding text's size and colour. */
+  variant?: 'row' | 'inline';
+  /** Extra classes for the box (inline variant). */
+  boxClassName?: string;
+  title?: string;
 }
 
-export function Checkbox({ checked, onChange, label, className = '', disabled }: CheckboxProps) {
+export function Checkbox({
+  checked,
+  onChange,
+  label,
+  className = '',
+  variant = 'row',
+  boxClassName = '',
+  title,
+}: CheckboxProps) {
+  if (variant === 'inline') {
+    return (
+      <button
+        type="button"
+        aria-pressed={checked}
+        title={title}
+        onClick={onChange}
+        className={`inline-flex items-center gap-8 p-0 bg-transparent border-0 rounded-none cursor-pointer ${className}`}
+      >
+        <span
+          aria-hidden
+          className={`inline-block w-16 h-16 shrink-0 border-2 border-border rounded-none ${checked ? 'bg-accent shadow-[inset_0_0_0_2px_var(--color-bg-dark)]' : 'bg-bg-dark'} ${boxClassName}`}
+        />
+        {label}
+      </button>
+    );
+  }
   return (
     <button
-      onClick={disabled ? undefined : onChange}
-      className={`flex items-center justify-between w-full py-6 px-10 bg-transparent border-none rounded-none text-left ${disabled ? 'cursor-default opacity-50' : 'cursor-pointer hover:bg-btn-bg'} ${className}`}
+      onClick={onChange}
+      title={title}
+      className={`flex items-center justify-between w-full py-6 px-10 bg-transparent border-none rounded-none cursor-pointer text-left hover:bg-btn-bg ${className}`}
     >
       <span>{label}</span>
       <span

@@ -1,18 +1,40 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
-import type { HooksConsentRequest } from '../../../core/src/messages.js';
-import { CLIENT_SETTING_KEYS, resolveClientSetting } from '../clientSettings.js';
-import { playDoneSound, playPermissionSound, setSoundEnabled } from '../notificationSound.js';
+import {
+  DEFAULT_DISCORD_INVITE,
+  type DiscordInvite,
+  parseDiscordInvite,
+} from '../../../core/src/discordInvite.js';
+import type {
+  AgentLauncher,
+  AgentMessageShow,
+  AgentVisit,
+  AgentWorktree,
+  Directory,
+  GridShift,
+  HooksConsentRequest,
+  LayoutBuildout,
+} from '../../../core/src/messages.js';
+import { handleCastMessage } from '../characters/castMessages.js';
+import { castStore } from '../characters/castStore.js';
+import { startOfficeSync } from '../characters/officeSprites.js';
+import { type Card, cardOrderOf } from '../components/cardBar.js';
+import { presentMessage } from '../messages/presentMessage.js';
+import { playChime } from '../notificationSound.js';
+import { clearAgentContextUsed, setAgentContextUsed } from '../office/contextGauge.js';
+import { applyAgentVisit } from '../office/engine/agentVisit.js';
 import type { ExistingAgentMeta, PendingAgent } from '../office/engine/existingAgents.js';
-import { reconcileExistingAgents } from '../office/engine/existingAgents.js';
+import {
+  reconcileExistingAgents,
+  restoreAgent,
+  staleAgentIds,
+} from '../office/engine/existingAgents.js';
 import type { OfficeState } from '../office/engine/officeState.js';
-import { setGhostHeadlessAgents as setRendererGhostHeadlessAgents } from '../office/engine/renderer.js';
 import { setFloorSprites } from '../office/floorTiles.js';
 import { buildDynamicCatalog } from '../office/layout/furnitureCatalog.js';
 import { migrateLayoutColors } from '../office/layout/layoutSerializer.js';
 import { setCarpetSprites } from '../office/sprites/carpetTiles.js';
 import { setPetTemplates } from '../office/sprites/petSpriteData.js';
-import { setCharacterTemplates } from '../office/sprites/spriteData.js';
 import {
   extractToolName,
   isSubagentToolName,
@@ -20,19 +42,37 @@ import {
 } from '../office/toolUtils.js';
 import type { OfficeLayout, ToolActivity } from '../office/types.js';
 import { setWallSprites } from '../office/wallTiles.js';
-import { isBrowserRuntime, isE2E } from '../runtime.js';
+import { handleAgentCharacterEditMessage } from '../officeMcp/agentCharacterEdits.js';
+import { handleAgentLayoutEditMessage } from '../officeMcp/agentLayoutEdits.js';
+import { handleOfficeMcpMessage } from '../officeMcp/officeMcpStore.js';
+import { handlePcShellMessage, usePcShells } from '../pcShells/pcShellStore.js';
+import { isE2E, officeRunsTerminals } from '../runtime.js';
+import { handleExternalAssetsMessage } from '../settings/externalAssetsStore.js';
+import { handleHooksStatusMessage } from '../settings/hooksStatusStore.js';
+import { handleSettingsMessage } from '../settings/settingsStore.js';
+import { handleSignInMessage } from '../signIn/signInStore.js';
 import { transport } from '../transport/index.js';
+import { onReconnect } from '../transport/onReconnect.js';
+import { handleTutorialMessage } from '../tutorial/tutorialStore.js';
+import { handleUsageMessage } from '../usage/usageStore.js';
+import {
+  clearCloseQuestionFor,
+  handleWorktreesMessage,
+  resetWorktreeListing,
+} from '../worktrees/worktreesStore.js';
+import type { Pane } from './terminalPanes.js';
+import { prefersReducedMotion } from './usePresence.js';
 
 /**
  * A Headless agent is one the office adopted from outside (`claude -p`, a session
  * picked up by Watch All Sessions) and therefore has no terminal to focus. Its
- * character renders translucent so it reads as untouchable at a glance.
+ * character can render translucent so it reads as untouchable at a glance.
  *
- * Standalone is exempt: that adapter has no terminals at all, so every agent
- * would qualify and the cue would distinguish nothing.
+ * Only where the office runs terminals: in one that runs none, every agent is
+ * adopted, so the cue would distinguish nothing and no agent is headless.
  */
-const isHeadlessAgent = (isExternal: boolean | undefined): boolean =>
-  isExternal === true && !isBrowserRuntime;
+const isHeadlessAgent = (isExternal: boolean | undefined, runsTerminals: boolean): boolean =>
+  isExternal === true && runsTerminals;
 
 export interface SubagentCharacter {
   id: number;
@@ -64,9 +104,23 @@ interface FurnitureAsset {
   frame?: number;
 }
 
-export interface WorkspaceFolder {
-  name: string;
+/** A Directory as the wire carries it (core/asyncapi.yaml documents its fields). */
+export type { Directory };
+
+/** A refused saveDirectory, shown inline in the Directory modal. `seq` rises
+ *  with every rejection so a repeat of the same one still reads as new. */
+export interface DirectoryRejection {
   path: string;
+  reason: string;
+  seq: number;
+}
+
+/** An accepted saveDirectory, acked to this office alone: the entry as the host
+ *  stored it (its name may not be anything this office typed). `seq` rises with
+ *  every ack, like DirectoryRejection's. */
+export interface DirectorySaved {
+  directory: Directory;
+  seq: number;
 }
 
 interface ExtensionMessageState {
@@ -74,33 +128,33 @@ interface ExtensionMessageState {
   selectedAgent: number | null;
   agentTools: Record<number, ToolActivity[]>;
   agentStatuses: Record<number, string>;
+  /** Latch: true once an agent has had any activity (first tool or status). */
+  agentSeenActivity: Record<number, boolean>;
   subagentTools: Record<number, Record<string, ToolActivity[]>>;
   subagentCharacters: SubagentCharacter[];
   layoutReady: boolean;
   layoutWasReset: boolean;
   loadedAssets?: { catalog: FurnitureAsset[]; sprites: Record<string, string[][]> };
-  workspaceFolders: WorkspaceFolder[];
-  /** Distinct folderNames seen across agents this session — source for the Areas folder dropdown. */
-  agentFolderNames: string[];
-  externalAssetDirectories: string[];
+  directories: Directory[];
+  /** Last refused saveDirectory/removeDirectory. The Directory modal shows it
+   *  inline. */
+  directoryRejection: DirectoryRejection | null;
+  /** Last accepted saveDirectory from this office: what closes the modal and
+   *  keys its Area mapping. */
+  directorySaved: DirectorySaved | null;
+  /** Paths the host recovered from past sessions, offered as taps in the
+   *  Directory modal. Refreshed every time the modal asks. */
+  directorySuggestions: string[];
+  /** Distinct directoryNames seen across agents this session — source for the Areas Directory dropdown. */
+  agentDirectoryNames: string[];
   lastSeenVersion: string;
+  /** The Intro's Discord invite count, as the server keeps it (settingsLoaded). */
+  discordInvite: DiscordInvite;
+  /** Record a new count: here at once, and stored on the server. */
+  setDiscordInvite: (invite: DiscordInvite) => void;
   extensionVersion: string;
-  watchAllSessions: boolean;
-  setWatchAllSessions: (v: boolean) => void;
-  alwaysShowLabels: boolean;
-  ghostHeadlessAgents: boolean;
-  setGhostHeadlessAgents: (v: boolean) => void;
   hooksEnabled: boolean;
   setHooksEnabled: (v: boolean) => void;
-  /** Actual install state per provider (hooksStatus messages) — absent/false
-   *  while first-run consent is pending, unlike hooksEnabled which defaults
-   *  true. Keyed by providerId; today's Settings checkbox reads 'claude'. */
-  hooksInstalled: Record<string, boolean>;
-  /** Bumped per provider on every hooksStatus message. `hooksInstalled` alone cannot say "the server answered": a
-   *  failed install re-reports the `false` already held, so no effect runs. The Intro needs the ARRIVAL to tell a
-   *  pending install from a failed one, per provider — A's status is never a verdict on B's install. */
-  hooksStatusSeq: Record<string, number>;
-  hooksInfoShown: boolean;
   /** First-run consent ask (hooksConsentRequest). Non-null while the server waits on an answer; carries the provider
    *  and the server's exact disclosure copy, so the consent step renders the terms being approved with no client
    *  duplicate to drift. Cleared on answer/dismissal, and by a matching provider's hooksStatus installed=true. */
@@ -109,10 +163,34 @@ interface ExtensionMessageState {
   // Areas
   areaMappings: Record<string, string[]>;
   setAreaMappings: (m: Record<string, string[]>) => void;
-  showAreas: boolean;
-  setShowAreas: (v: boolean) => void;
-  /** True when the WebSocket client is non-localhost; UI mutations disabled. */
-  readOnly: boolean;
+  /** A read-only office (standalone without the server token): every change it
+   *  sends is refused, so the UI hides the controls that would send one. */
+  officeReadOnly: boolean;
+  // Terminal (standalone only; always false/empty under VS Code, which owns its
+  // own terminals and never sends these messages)
+  terminalAvailable: boolean;
+  terminalUnavailableReason: string | null;
+  /** Agent ids with a live server-side PTY, in the order they opened. */
+  terminalAgentIds: number[];
+  /** The panes this office may attach to, in the order they opened: agents',
+   *  then PC shells' (only where this office runs terminals; a read-only one
+   *  is never told of shells). */
+  panes: Pane[];
+  /** The cards, in the card order every client shares: `agents` minus
+   *  Teammates, and the live PC shells; the server's order first, newer after. */
+  cards: Card[];
+  /** Reorder the cards (a finished drag): shown at once, saved by the server,
+   *  which tells every open office. */
+  saveCardOrder: (order: number[]) => void;
+}
+
+/** Drop one key from a keyed-by-agent record without touching identity when
+ *  the key is absent (so React skips the re-render). */
+function omitKey<T>(record: Record<number, T>, id: number): Record<number, T> {
+  if (!(id in record)) return record;
+  const next = { ...record };
+  delete next[id];
+  return next;
 }
 
 function saveAgentSeats(os: OfficeState): void {
@@ -128,6 +206,9 @@ export function useExtensionMessages(
   const [selectedAgent, setSelectedAgent] = useState<number | null>(null);
   const [agentTools, setAgentTools] = useState<Record<number, ToolActivity[]>>({});
   const [agentStatuses, setAgentStatuses] = useState<Record<number, string>>({});
+  const [agentSeenActivity, setAgentSeenActivity] = useState<Record<number, boolean>>({});
+  const markSeenActivity = (id: number) =>
+    setAgentSeenActivity((prev) => (prev[id] ? prev : { ...prev, [id]: true }));
   const [subagentTools, setSubagentTools] = useState<
     Record<number, Record<string, ToolActivity[]>>
   >({});
@@ -137,38 +218,59 @@ export function useExtensionMessages(
   const [loadedAssets, setLoadedAssets] = useState<
     { catalog: FurnitureAsset[]; sprites: Record<string, string[][]> } | undefined
   >();
-  const [workspaceFolders, setWorkspaceFolders] = useState<WorkspaceFolder[]>([]);
-  const [agentFolderNames, setAgentFolderNames] = useState<string[]>([]);
-  const [externalAssetDirectories, setExternalAssetDirectories] = useState<string[]>([]);
+  const [directories, setDirectories] = useState<Directory[]>([]);
+  const [directoryRejection, setDirectoryRejection] = useState<DirectoryRejection | null>(null);
+  const [directorySaved, setDirectorySaved] = useState<DirectorySaved | null>(null);
+  const [directorySuggestions, setDirectorySuggestions] = useState<string[]>([]);
+  const [agentDirectoryNames, setAgentDirectoryNames] = useState<string[]>([]);
   const [lastSeenVersion, setLastSeenVersion] = useState('');
+  const [discordInvite, setDiscordInviteState] = useState<DiscordInvite>(DEFAULT_DISCORD_INVITE);
+  const setDiscordInvite = useCallback((invite: DiscordInvite) => {
+    setDiscordInviteState(invite);
+    transport.send({ type: 'setDiscordInvite', invite });
+  }, []);
   const [extensionVersion, setExtensionVersion] = useState('');
-  const [watchAllSessions, setWatchAllSessions] = useState(false);
-  const [alwaysShowLabels, setAlwaysShowLabels] = useState(false);
-  const [ghostHeadlessAgents, setGhostHeadlessAgentsState] = useState(false);
   const [hooksEnabled, setHooksEnabled] = useState(true);
-  const [hooksInstalled, setHooksInstalled] = useState<Record<string, boolean>>({});
-  const [hooksStatusSeq, setHooksStatusSeq] = useState<Record<string, number>>({});
-  const [hooksInfoShown, setHooksInfoShown] = useState(true);
   // FIFO of pending consent asks, at most one per provider (a re-ask replaces that provider's entry in place). The
   // HEAD is what the Intro renders; answering, dismissing, or mooting it advances to the next provider's ask rather
   // than dropping it — the server sends one request per provider on the same handshake.
   const [consentQueue, setConsentQueue] = useState<HooksConsentRequest[]>([]);
   const consentRequest = consentQueue[0] ?? null;
   const [areaMappings, setAreaMappings] = useState<Record<string, string[]>>({});
-  const [showAreas, setShowAreas] = useState(false);
-  const [readOnly, setReadOnly] = useState(false);
-  // Mirror readOnly in a ref so the message handler (subscribed once) sees the
-  // latest value without re-subscribing. settingsLoaded arrives after the
-  // handler is already mounted, so the closure would otherwise capture the
-  // initial false.
-  const readOnlyRef = useRef(false);
-
-  // The renderer keeps its own module-level copy (read every rAF frame), so both
-  // sources of truth move together — the persisted value on settingsLoaded and
-  // the user's click in Settings.
-  const applyGhostHeadlessAgents = useCallback((enabled: boolean) => {
-    setGhostHeadlessAgentsState(enabled);
-    setRendererGhostHeadlessAgents(enabled);
+  // Never sent under VS Code, so it stays false there.
+  const [officeReadOnly, setOfficeReadOnly] = useState(false);
+  // Terminal control plane (standalone only; the server never sends these in
+  // VS Code mode, so terminalAvailable stays false and no terminal UI renders).
+  const [terminalAvailable, setTerminalAvailable] = useState(false);
+  const [terminalUnavailableReason, setTerminalUnavailableReason] = useState<string | null>(null);
+  /** Agent ids with a live PTY, in the order their terminals opened. */
+  const [terminalAgentIds, setTerminalAgentIds] = useState<number[]>([]);
+  /** Agents that are Teammates (they have a Lead). They get no card. */
+  const [teammateIds, setTeammateIds] = useState<ReadonlySet<number>>(new Set());
+  const markTeammate = (id: number) =>
+    setTeammateIds((prev) => (prev.has(id) ? prev : new Set(prev).add(id)));
+  const unmarkTeammate = (id: number) =>
+    setTeammateIds((prev) => (prev.has(id) ? new Set([...prev].filter((t) => t !== id)) : prev));
+  const [cardOrder, setCardOrder] = useState<number[]>([]);
+  // PC shells (pcShells/pcShellStore.ts): a card each, and a pane where this
+  // office runs terminals. Not agents: never in `agents` or the office's characters.
+  const { shells: pcShells } = usePcShells();
+  const cards = useMemo(
+    () => cardOrderOf(cardOrder, agents, teammateIds, pcShells),
+    [cardOrder, agents, teammateIds, pcShells],
+  );
+  const panes = useMemo(
+    (): Pane[] => [
+      ...terminalAgentIds.map((id): Pane => ({ kind: 'agent', id })),
+      ...(terminalAvailable
+        ? pcShells.map((shell): Pane => ({ kind: 'pcShell', id: shell.id }))
+        : []),
+    ],
+    [terminalAvailable, terminalAgentIds, pcShells],
+  );
+  const saveCardOrder = useCallback((order: number[]) => {
+    setCardOrder(order);
+    transport.send({ type: 'saveCardOrder', order });
   }, []);
 
   // Track whether initial layout has been loaded (ref to avoid re-render)
@@ -180,16 +282,66 @@ export function useExtensionMessages(
   // character to a new tile every turn. Cleared by subagentClear/agentClosed.
   const backgroundParentToolIdsRef = useRef<Record<number, Set<string>>>({});
 
+  // the office wears the cast
+  useEffect(() => startOfficeSync(castStore), []);
+
   useEffect(() => {
     // Buffer agents from existingAgents until layout is loaded
     let pendingAgents: PendingAgent[] = [];
 
-    // Accumulate distinct folderNames seen across agents (never removed during the
-    // session): the source for the Areas folder-mapping dropdown, so a folder stays
+    // Accumulate distinct directoryNames seen across agents (never removed during the
+    // session): the source for the Areas Directory-mapping dropdown, so a Directory stays
     // editable even after its agents close.
-    const noteFolderName = (name?: string) => {
+    const noteDirectoryName = (name?: string) => {
       if (!name) return;
-      setAgentFolderNames((prev) => (prev.includes(name) ? prev : [...prev, name]));
+      setAgentDirectoryNames((prev) => (prev.includes(name) ? prev : [...prev, name]));
+    };
+
+    const closeAgent = (os: OfficeState, id: number) => {
+      setAgents((prev) => prev.filter((a) => a !== id));
+      setSelectedAgent((prev) => (prev === id ? null : prev));
+      // Drop the drawer tab too. terminalSessionClosed normally does this, but
+      // an agent can be removed without its PTY ever reporting an exit (e.g.
+      // stale cleanup), and a tab for a gone agent would attach to nothing.
+      setTerminalAgentIds((prev) => prev.filter((a) => a !== id));
+      // Gone on its own while asked: its leave asks again if it must.
+      clearCloseQuestionFor(id);
+      unmarkTeammate(id);
+      setAgentTools((prev) => omitKey(prev, id));
+      setAgentStatuses((prev) => omitKey(prev, id));
+      setAgentSeenActivity((prev) => omitKey(prev, id));
+      setSubagentTools((prev) => omitKey(prev, id));
+      // Remove all sub-agent characters belonging to this agent
+      delete backgroundParentToolIdsRef.current[id];
+      os.removeAllSubagents(id);
+      setSubagentCharacters((prev) => prev.filter((s) => s.parentAgentId !== id));
+      os.removeAgent(id);
+      clearAgentContextUsed(id);
+    };
+
+    // A dropped socket (a phone's screen going off, a server restart) loses
+    // every broadcast sent meanwhile, and none is ever replayed: a missed
+    // subagentClear left its sub-agent in the office until a reload. So each
+    // reconnect asks for the snapshot again (webviewReady) and takes it as the
+    // whole truth: agents it doesn't list are closed, and activity — tools,
+    // statuses, sub-agents — is dropped for the replay that follows the
+    // snapshot to rebuild. Live sub-agents return on the spot they left.
+    let resyncPending = false;
+    // Whether this office runs terminals (officeRunsTerminals): known before
+    // any agent arrives, since terminalAvailability precedes them on connect.
+    let runsTerminals = officeRunsTerminals(false);
+    const resyncFromSnapshot = (os: OfficeState, incoming: number[]) => {
+      for (const id of staleAgentIds(os.characters.keys(), incoming)) closeAgent(os, id);
+      os.detachSubagentsForResync();
+      setSubagentCharacters([]);
+      setSubagentTools({});
+      setAgentTools({});
+      setAgentStatuses({});
+      backgroundParentToolIdsRef.current = {};
+      for (const id of incoming) {
+        os.setAgentTool(id, null);
+        os.setAgentActive(id, false);
+      }
     };
 
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -216,11 +368,61 @@ export function useExtensionMessages(
         });
       }
 
+      // Usage bars (usage/usageStore.ts): the bridge's state and the plan usage.
+      if (handleUsageMessage(msg)) return;
+      // Worktrees (worktrees/worktreesStore.ts): listings, refusals, the close question.
+      if (handleWorktreesMessage(msg)) return;
+      // The per-adapter settings (settings/settingsStore.ts): sound, agent
+      // labels, the Permission mode. It reads settingsLoaded's share and
+      // leaves the rest of it to the branch below.
+      if (handleSettingsMessage(msg)) return;
+      // Settings → External assets (settings/externalAssetsStore.ts).
+      if (handleExternalAssetsMessage(msg)) return;
+      if (handleSignInMessage(msg)) return;
+      // The Pixel Office MCP (officeMcp/officeMcpStore.ts): its settings and Intro step.
+      if (handleOfficeMcpMessage(msg)) return;
+      // The tutorial (tutorial/tutorialStore.ts): its offer, its run, a refused start.
+      if (handleTutorialMessage(msg)) return;
+      // PC shells (pcShells/pcShellStore.ts): the live list (it lights their PCs), answers.
+      if (handlePcShellMessage(msg, os)) return;
+      if (handleAgentLayoutEditMessage(msg)) return;
+      if (handleAgentCharacterEditMessage(msg)) return;
+      // The cast (characters/castMessages.ts): profiles, items, looks, external sprites.
+      if (handleCastMessage(msg, os)) return;
+
       if (msg.type === 'providerCapabilities') {
         setProviderCapabilities({
           readingTools: msg.readingTools,
           subagentToolNames: msg.subagentToolNames,
         });
+        return;
+      }
+
+      if (msg.type === 'officeAccess') {
+        setOfficeReadOnly(msg.readOnly === true);
+        // Every connect's snapshot re-sends the Worktrees from scratch.
+        resetWorktreeListing();
+        return;
+      }
+
+      if (msg.type === 'terminalAvailability') {
+        setTerminalAvailable(msg.available as boolean);
+        runsTerminals = officeRunsTerminals(msg.available as boolean);
+        setTerminalUnavailableReason((msg.reason as string | undefined) ?? null);
+        return;
+      }
+
+      if (msg.type === 'terminalSessionOpened') {
+        // Deduped: webviewReady re-announces every live session so a reloaded
+        // client rebuilds its tabs, and that can race a live agentCreated.
+        const agentId = msg.agentId as number;
+        setTerminalAgentIds((prev) => (prev.includes(agentId) ? prev : [...prev, agentId]));
+        return;
+      }
+
+      if (msg.type === 'terminalSessionClosed') {
+        const agentId = msg.agentId as number;
+        setTerminalAgentIds((prev) => prev.filter((id) => id !== agentId));
         return;
       }
 
@@ -233,29 +435,35 @@ export function useExtensionMessages(
         const rawLayout = msg.layout as OfficeLayout | null;
         const layout = rawLayout && rawLayout.version === 1 ? migrateLayoutColors(rawLayout) : null;
         if (layout) {
-          os.rebuildFromLayout(layout);
+          // An agent's edit builds in (the Buildout) in an office already showing
+          // the layout, unless the user prefers reduced motion: then, like any
+          // other layout, it just appears (moved with the edit's resize).
+          const buildout = msg.buildout as LayoutBuildout | undefined;
+          const shift = msg.shift as GridShift | undefined;
+          if (buildout && layoutReadyRef.current && !prefersReducedMotion()) {
+            os.startBuildout(layout, buildout, shift);
+          } else {
+            os.rebuildFromLayout(layout, shift);
+          }
           onLayoutLoaded?.(layout);
         } else {
           // Default layout — snapshot whatever OfficeState built
           onLayoutLoaded?.(os.getLayout());
         }
         // Add buffered agents now that layout (and seats) are correct
-        for (const p of pendingAgents) {
-          os.addAgent(p.id, p.palette, p.hueShift, p.seatId, true, p.folderName);
-          if (p.isHeadless) os.setHeadless(p.id, true);
-        }
+        for (const p of pendingAgents) restoreAgent(os, p);
         pendingAgents = [];
         layoutReadyRef.current = true;
         setLayoutReady(true);
         if (msg.wasReset) {
           setLayoutWasReset(true);
         }
-        if (os.characters.size > 0 && !readOnlyRef.current) {
+        if (os.characters.size > 0) {
           saveAgentSeats(os);
         }
       } else if (msg.type === 'agentCreated') {
         const id = msg.id as number;
-        const folderName = msg.folderName as string | undefined;
+        const directoryName = msg.directoryName as string | undefined;
         const isTeammate = msg.isTeammate as boolean | undefined;
         const teammateName = msg.teammateName as string | undefined;
         const teammateParentId = msg.parentAgentId as number | undefined;
@@ -266,75 +474,89 @@ export function useExtensionMessages(
           setSelectedAgent(id);
         }
         if (isTeammate && teammateParentId !== undefined) {
-          // Teammate: inherit parent's palette and workspace folderName (teammate runs
+          markTeammate(id);
+          // Teammate: inherit parent's palette and workspace directoryName (teammate runs
           // in the same workspace as the lead). Name shown via agentName (teamRoleLabel).
           // Seat them at the free seat closest to the lead so the team clusters.
+          // The server's look wins (it copied the lead's when the teammate was
+          // created); the lead's character here is only a fallback.
           const parentCh = os.characters.get(teammateParentId);
-          const palette = parentCh ? parentCh.palette : undefined;
-          const hueShift = parentCh ? parentCh.hueShift : undefined;
+          const palette = (msg.palette as number | undefined) ?? parentCh?.palette;
+          const repeat =
+            msg.palette !== undefined ? (msg.repeat as number | undefined) : parentCh?.repeat;
           os.addAgent(
             id,
             palette,
-            hueShift,
+            repeat,
             undefined,
             undefined,
-            parentCh?.folderName,
+            parentCh?.directoryName,
             teammateParentId,
           );
-          noteFolderName(parentCh?.folderName);
+          noteDirectoryName(parentCh?.directoryName);
           // Set team metadata on the character
           const ch = os.characters.get(id);
           if (ch) {
             ch.leadAgentId = teammateParentId;
             ch.teamName = teamName ?? parentCh?.teamName;
             ch.agentName = teammateName;
+            // A teammate works on its lead's branch.
+            ch.worktree = (msg.worktree as AgentWorktree | undefined) ?? parentCh?.worktree;
           }
         } else {
           const palette = msg.palette as number | undefined;
-          const hueShift = msg.hueShift as number | undefined;
-          os.addAgent(id, palette, hueShift, undefined, undefined, folderName);
-          noteFolderName(folderName);
-          if (isHeadlessAgent(msg.isExternal as boolean | undefined)) {
+          const repeat = msg.repeat as number | undefined;
+          // A resumed conversation asks for the seat its agent sat in.
+          const seatId = msg.seatId as string | undefined;
+          os.addJoiningAgent(
+            id,
+            palette,
+            repeat,
+            seatId,
+            directoryName,
+            msg.nickname as string | undefined,
+          );
+          noteDirectoryName(directoryName);
+          const worktree = msg.worktree as AgentWorktree | undefined;
+          const ch = os.characters.get(id);
+          if (ch && worktree) ch.worktree = worktree;
+          os.setAgentNickname(id, msg.nickname as string | undefined);
+          if (isHeadlessAgent(msg.isExternal as boolean | undefined, runsTerminals)) {
             os.setHeadless(id, true);
           }
+          // Launched by another agent (launch_agent): its launcher walks to its
+          // seat, and it appears as the launcher arrives, its first message said.
+          const launcher = msg.launchedBy as AgentLauncher | undefined;
+          if (launcher && os.characters.has(launcher.id)) {
+            os.holdSpawn(id);
+            presentMessage(
+              os,
+              {
+                fromId: launcher.id,
+                toIds: [id],
+                gist: launcher.gist ?? '',
+                dialog: launcher.gist !== undefined,
+              },
+              () => os.releaseSpawn(id),
+            );
+          }
         }
-        if (!readOnlyRef.current) saveAgentSeats(os);
+        saveAgentSeats(os);
       } else if (msg.type === 'agentClosed') {
-        const id = msg.id as number;
-        setAgents((prev) => prev.filter((a) => a !== id));
-        setSelectedAgent((prev) => (prev === id ? null : prev));
-        setAgentTools((prev) => {
-          if (!(id in prev)) return prev;
-          const next = { ...prev };
-          delete next[id];
-          return next;
-        });
-        setAgentStatuses((prev) => {
-          if (!(id in prev)) return prev;
-          const next = { ...prev };
-          delete next[id];
-          return next;
-        });
-        setSubagentTools((prev) => {
-          if (!(id in prev)) return prev;
-          const next = { ...prev };
-          delete next[id];
-          return next;
-        });
-        // Remove all sub-agent characters belonging to this agent
-        delete backgroundParentToolIdsRef.current[id];
-        os.removeAllSubagents(id);
-        setSubagentCharacters((prev) => prev.filter((s) => s.parentAgentId !== id));
-        os.removeAgent(id);
+        closeAgent(os, msg.id as number);
       } else if (msg.type === 'existingAgents') {
         const incoming = msg.agents as number[];
+        if (resyncPending) {
+          resyncPending = false;
+          resyncFromSnapshot(os, incoming);
+        }
         const meta = (msg.agentMeta || {}) as Record<number, ExistingAgentMeta>;
-        const folderNames = (msg.folderNames || {}) as Record<number, string>;
+        const directoryNames = (msg.directoryNames || {}) as Record<number, string>;
         const externalAgents = (msg.externalAgents || {}) as Record<number, boolean>;
         const headlessAgents: Record<number, boolean> = {};
         for (const id of incoming) {
-          noteFolderName(folderNames[id]);
-          if (isHeadlessAgent(externalAgents[id])) headlessAgents[id] = true;
+          noteDirectoryName(directoryNames[id]);
+          if (isHeadlessAgent(externalAgents[id], runsTerminals)) headlessAgents[id] = true;
         }
         // Order-independent restore: add agents now if the layout (and its seats)
         // is already built, otherwise buffer them for the next layoutLoaded.
@@ -345,10 +567,14 @@ export function useExtensionMessages(
             os,
             incoming,
             meta,
-            folderNames,
+            {
+              directoryNames,
+              headless: headlessAgents,
+              worktrees: (msg.worktrees || {}) as Record<number, AgentWorktree>,
+              nicknames: (msg.nicknames || {}) as Record<number, string>,
+            },
             layoutReadyRef.current,
             pendingAgents,
-            headlessAgents,
           )
         ) {
           saveAgentSeats(os);
@@ -368,6 +594,7 @@ export function useExtensionMessages(
         const toolId = msg.toolId as string;
         const status = msg.status as string;
         const permissionActive = msg.permissionActive as boolean | undefined;
+        markSeenActivity(id);
         setAgentTools((prev) => {
           const list = prev[id] || [];
           if (list.some((t) => t.toolId === toolId)) return prev;
@@ -430,12 +657,7 @@ export function useExtensionMessages(
       } else if (msg.type === 'agentToolsClear') {
         const id = msg.id as number;
         const bgSet = backgroundParentToolIdsRef.current[id];
-        setAgentTools((prev) => {
-          if (!(id in prev)) return prev;
-          const next = { ...prev };
-          delete next[id];
-          return next;
-        });
+        setAgentTools((prev) => omitKey(prev, id));
         // Keep sub-tool rows of live background spawns: their sub-characters
         // survive the parent's turn end and stay animated by their own activity.
         setSubagentTools((prev) => {
@@ -483,19 +705,16 @@ export function useExtensionMessages(
       } else if (msg.type === 'agentStatus') {
         const id = msg.id as number;
         const status = msg.status as string;
+        markSeenActivity(id);
         setAgentStatuses((prev) => {
-          if (status === 'active') {
-            if (!(id in prev)) return prev;
-            const next = { ...prev };
-            delete next[id];
-            return next;
-          }
+          if (status === 'active') return omitKey(prev, id);
           return { ...prev, [id]: status };
         });
         os.setAgentActive(id, status === 'active');
         if (status === 'waiting') {
           os.showWaitingBubble(id, msg.awaitingInput === true);
-          playDoneSound();
+          // Two moments, one status: the fact it arrives with tells them apart.
+          playChime(msg.awaitingInput === true ? 'waitingForInput' : 'turnDone');
         }
       } else if (msg.type === 'agentToolPermission') {
         const id = msg.id as number;
@@ -508,7 +727,7 @@ export function useExtensionMessages(
           };
         });
         os.showPermissionBubble(id);
-        playPermissionSound();
+        playChime('permissionRequest');
       } else if (msg.type === 'subagentToolPermission') {
         const id = msg.id as number;
         const parentToolId = msg.parentToolId as string;
@@ -609,14 +828,6 @@ export function useExtensionMessages(
         setSubagentCharacters((prev) =>
           prev.filter((s) => !(s.parentAgentId === id && s.parentToolId === parentToolId)),
         );
-      } else if (msg.type === 'characterSpritesLoaded') {
-        const characters = msg.characters as Array<{
-          down: string[][][];
-          up: string[][][];
-          right: string[][][];
-        }>;
-        console.log(`[Webview] Received ${characters.length} pre-colored character sprites`);
-        setCharacterTemplates(characters);
       } else if (msg.type === 'petSpritesLoaded') {
         const pets = msg.pets;
         if (!Array.isArray(pets)) {
@@ -646,86 +857,43 @@ export function useExtensionMessages(
         const sets = msg.sets as string[][][][];
         console.log(`[Webview] Received ${sets.length} carpet variant(s)`);
         setCarpetSprites(sets);
+      } else if (msg.type === 'cardOrderLoaded') {
+        setCardOrder(msg.order);
       } else if (msg.type === 'areaMappingsLoaded') {
         const mappings = (msg.mappings ?? {}) as Record<string, string[]>;
         setAreaMappings(mappings);
         os.setAreaMappings(mappings);
-      } else if (msg.type === 'workspaceFolders') {
-        const folders = msg.folders as WorkspaceFolder[];
-        setWorkspaceFolders(folders);
+      } else if (msg.type === 'directoriesLoaded') {
+        const directories = msg.directories as Directory[];
+        setDirectories(directories);
+        os.pieces.setDirectoryNames(directories.map((d) => d.name));
+      } else if (msg.type === 'directorySuggestions') {
+        setDirectorySuggestions((msg.paths ?? []) as string[]);
+      } else if (msg.type === 'directorySaved') {
+        const directory = msg.directory as Directory;
+        setDirectorySaved((prev) => ({ directory, seq: (prev?.seq ?? 0) + 1 }));
+      } else if (msg.type === 'directoryRejected') {
+        setDirectoryRejection((prev) => ({
+          path: msg.path as string,
+          reason: msg.reason as string,
+          seq: (prev?.seq ?? 0) + 1,
+        }));
       } else if (msg.type === 'settingsLoaded') {
-        // Read readOnly flag first to determine whether to use localStorage
-        const isReadOnly = msg.readOnly === true;
-        if (typeof msg.readOnly === 'boolean') {
-          readOnlyRef.current = isReadOnly;
-          setReadOnly(isReadOnly);
-        }
-
-        // Client-only settings: use localStorage for remote clients, server values for localhost
-        setSoundEnabled(
-          resolveClientSetting(
-            isReadOnly,
-            CLIENT_SETTING_KEYS.SOUND_ENABLED,
-            msg.soundEnabled as boolean,
-          ),
-        );
-        if (typeof msg.watchAllSessions === 'boolean') {
-          setWatchAllSessions(msg.watchAllSessions as boolean);
-        }
-        if (typeof msg.alwaysShowLabels === 'boolean') {
-          setAlwaysShowLabels(
-            resolveClientSetting(
-              isReadOnly,
-              CLIENT_SETTING_KEYS.ALWAYS_SHOW_LABELS,
-              msg.alwaysShowLabels as boolean,
-            ),
-          );
-        }
-        if (typeof msg.ghostHeadlessAgents === 'boolean') {
-          applyGhostHeadlessAgents(msg.ghostHeadlessAgents as boolean);
-        }
         if (typeof msg.hooksEnabled === 'boolean') {
           setHooksEnabled(msg.hooksEnabled as boolean);
         }
-        if (typeof msg.hooksInfoShown === 'boolean') {
-          setHooksInfoShown(
-            resolveClientSetting(
-              isReadOnly,
-              CLIENT_SETTING_KEYS.HOOKS_INFO_SHOWN,
-              msg.hooksInfoShown as boolean,
-            ),
-          );
-        }
-        if (typeof msg.showAreas === 'boolean') {
-          setShowAreas(
-            resolveClientSetting(
-              isReadOnly,
-              CLIENT_SETTING_KEYS.SHOW_AREAS,
-              msg.showAreas as boolean,
-            ),
-          );
-        }
-        if (Array.isArray(msg.externalAssetDirectories)) {
-          setExternalAssetDirectories(msg.externalAssetDirectories as string[]);
-        }
         if (typeof msg.lastSeenVersion === 'string') {
-          setLastSeenVersion(
-            resolveClientSetting(
-              isReadOnly,
-              CLIENT_SETTING_KEYS.LAST_SEEN_VERSION,
-              msg.lastSeenVersion as string,
-            ),
-          );
+          setLastSeenVersion(msg.lastSeenVersion as string);
         }
+        setDiscordInviteState(parseDiscordInvite(msg.discordInvite));
         if (typeof msg.extensionVersion === 'string') {
           setExtensionVersion(msg.extensionVersion as string);
         }
       } else if (msg.type === 'hooksStatus') {
-        if (typeof msg.installed === 'boolean' && typeof msg.providerId === 'string') {
-          const providerId = msg.providerId as string;
-          const installed = msg.installed as boolean;
-          setHooksInstalled((m) => ({ ...m, [providerId]: installed }));
-          setHooksStatusSeq((m) => ({ ...m, [providerId]: (m[providerId] ?? 0) + 1 }));
+        // The status itself (settings/hooksStatusStore.ts); the consent queue stays here.
+        const status = handleHooksStatusMessage(msg);
+        if (status) {
+          const { providerId, installed } = status;
           if (installed) {
             // Moot once THIS provider's hooks are installed — the Settings toggle or another tab granted consent
             // while the dialog was open. Drop it from the queue (head or queued) rather than let a stale approval
@@ -743,7 +911,12 @@ export function useExtensionMessages(
             type: 'hooksConsentRequest',
             providerId: msg.providerId as string,
             headline: msg.headline as string,
+            summary: typeof msg.summary === 'string' ? msg.summary : '',
             disclosure: msg.disclosure as string,
+            // An older server never says: assume installed (no extra step).
+            cliInstalled: msg.cliInstalled !== false,
+            // Someone who has used the office before: greeted again, not welcomed.
+            ...(msg.returning === true ? { returning: true } : {}),
           };
           setConsentQueue((q) => {
             const i = q.findIndex((r) => r.providerId === request.providerId);
@@ -752,10 +925,6 @@ export function useExtensionMessages(
             next[i] = request; // a re-ask carries the freshest copy
             return next;
           });
-        }
-      } else if (msg.type === 'externalAssetDirectoriesUpdated') {
-        if (Array.isArray(msg.dirs)) {
-          setExternalAssetDirectories(msg.dirs as string[]);
         }
       } else if (msg.type === 'furnitureAssetsLoaded') {
         try {
@@ -770,6 +939,13 @@ export function useExtensionMessages(
         }
       } else if (msg.type === 'agentTeamInfo') {
         const id = msg.id as number;
+        // Each team-info message is the agent's whole team state: a lead id
+        // makes it a Teammate, none makes it a main agent again.
+        if (msg.leadAgentId !== undefined) {
+          markTeammate(id);
+        } else {
+          unmarkTeammate(id);
+        }
         os.setTeamInfo(
           id,
           msg.teamName as string | undefined,
@@ -778,14 +954,38 @@ export function useExtensionMessages(
           msg.leadAgentId as number | undefined,
           msg.teamUsesTmux as boolean | undefined,
         );
+      } else if (msg.type === 'agentWorktreeChanged') {
+        // The agent moved itself into or out of a worktree mid-session: its
+        // label and card follow (the card re-renders with the agent list).
+        os.setAgentWorktree(msg.id as number, msg.worktree as AgentWorktree | undefined);
+        setAgents((prev) => [...prev]);
       } else if (msg.type === 'agentContextUsage') {
         const id = msg.id as number;
         os.setAgentContext(id, msg.contextTokens as number, msg.maxContextTokens as number);
+        setAgentContextUsed(id, msg.contextTokens as number, msg.maxContextTokens as number);
+      } else if (msg.type === 'agentVisit') {
+        // A Visit sent through the Pixel Office MCP (or its end); the connect
+        // snapshot re-sends every agent's, so a reconnect takes it as the truth.
+        applyAgentVisit(os, msg as AgentVisit);
+      } else if (msg.type === 'agentMessageShow') {
+        // An agent messaged others: its character walks over, and the words
+        // show at the office's foot as it arrives (offices open at the time only).
+        const show = msg as AgentMessageShow;
+        presentMessage(os, show);
       }
     };
     const unsubscribe = transport.onMessage(handler);
     transport.send({ type: 'webviewReady' });
-    return unsubscribe;
+    // The first connect flushes the webviewReady queued above; every later one
+    // is a reconnect and resyncs (see resyncFromSnapshot).
+    const unsubscribeReconnect = onReconnect(transport, () => {
+      resyncPending = true;
+      transport.send({ type: 'webviewReady' });
+    });
+    return () => {
+      unsubscribe();
+      unsubscribeReconnect();
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [getOfficeState]);
 
@@ -806,29 +1006,28 @@ export function useExtensionMessages(
 
   return {
     agents,
+    cards,
+    saveCardOrder,
     selectedAgent,
     agentTools,
     agentStatuses,
+    agentSeenActivity,
     subagentTools,
     subagentCharacters,
     layoutReady,
     layoutWasReset,
     loadedAssets,
-    workspaceFolders,
-    agentFolderNames,
-    externalAssetDirectories,
+    directories,
+    directoryRejection,
+    directorySaved,
+    directorySuggestions,
+    agentDirectoryNames,
     lastSeenVersion,
+    discordInvite,
+    setDiscordInvite,
     extensionVersion,
-    watchAllSessions,
-    setWatchAllSessions,
-    alwaysShowLabels,
-    ghostHeadlessAgents,
-    setGhostHeadlessAgents: applyGhostHeadlessAgents,
     hooksEnabled,
-    hooksInstalled,
-    hooksStatusSeq,
     setHooksEnabled,
-    hooksInfoShown,
     consentRequest,
     // Called when a tour ends (answer + Let's Go, the X, Escape) with the providerId that tour was ABOUT, removing
     // that entry so the next provider's ask becomes the head. Keyed by id, not a blind shift: an answered ask's own
@@ -843,8 +1042,10 @@ export function useExtensionMessages(
     ),
     areaMappings,
     setAreaMappings,
-    showAreas,
-    setShowAreas,
-    readOnly,
+    officeReadOnly,
+    terminalAvailable,
+    terminalUnavailableReason,
+    terminalAgentIds,
+    panes,
   };
 }

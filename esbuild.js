@@ -35,23 +35,35 @@ function copyAssets() {
 }
 
 /**
+ * Copy the wardrobe art (core/src/characters/art: the PNGs and wardrobe.json, not its .ts)
+ * to dist/assets/wardrobe, where the server draws characters from (server/src/characterArt.ts).
+ * Runs after copyAssets, which replaces dist/assets.
+ */
+function copyWardrobeArt() {
+  const srcDir = path.join(__dirname, 'core', 'src', 'characters', 'art');
+  const dstDir = path.join(__dirname, 'dist', 'assets', 'wardrobe');
+  fs.rmSync(dstDir, { recursive: true, force: true });
+  fs.cpSync(srcDir, dstDir, {
+    recursive: true,
+    filter: (src) =>
+      fs.statSync(src).isDirectory() || src.endsWith('.png') || src.endsWith('wardrobe.json'),
+  });
+  console.log('✓ Copied wardrobe art → dist/assets/wardrobe/');
+}
+
+/**
  * Bundle hook scripts (TypeScript) to dist/hooks via esbuild.
  * Produces a self-contained CJS file with shebang for Claude Code to execute.
  */
 function buildHooks() {
-  const entry = path.join(
-    __dirname,
-    'server',
-    'src',
-    'providers',
-    'hook',
-    'claude',
-    'hooks',
-    'claude-hook.ts',
-  );
-  if (!fs.existsSync(entry)) return;
+  const hooksDir = path.join(__dirname, 'server', 'src', 'providers', 'hook', 'claude', 'hooks');
+  // The hook script, and the status line bridge (Settings → Usage Bars).
+  const entries = ['claude-hook.ts', 'claude-statusline.ts']
+    .map((name) => path.join(hooksDir, name))
+    .filter((entry) => fs.existsSync(entry));
+  if (entries.length === 0) return;
   require('esbuild').buildSync({
-    entryPoints: [entry],
+    entryPoints: entries,
     bundle: true,
     platform: 'node',
     target: 'node18',
@@ -107,8 +119,10 @@ async function main() {
     await ctx.dispose();
     // Copy assets and hooks after build
     copyAssets();
+    copyWardrobeArt();
     buildHooks();
     await buildCli();
+    await buildPtyHost();
     await buildUninstall();
   }
 }
@@ -138,13 +152,45 @@ async function buildCli() {
     sourcemap: !production,
     platform: 'node',
     outfile: 'dist/cli.js',
-    external: ['fastify', '@fastify/websocket', '@fastify/static', '@fastify/cors'],
+    external: [
+      'fastify',
+      '@fastify/websocket',
+      '@fastify/static',
+      '@fastify/cors',
+      // Native PTY modules: they ship platform-specific .node binaries that
+      // cannot be bundled, and they're OPTIONAL -- esbuild must not fail the
+      // build when they're absent, and the runtime require() must be left
+      // intact so its failure can be caught and degraded gracefully.
+      // See server/src/terminal/ptyModule.ts.
+      '@lydell/node-pty',
+      'node-pty',
+    ],
     define: versionDefine,
     logLevel: 'silent',
   });
   if (!production) {
     console.log('[build] CLI bundled: dist/cli.mjs');
   }
+}
+
+/**
+ * Bundle the PTY host (`pixel-agents --pty-host`). Development only: it is
+ * deliberately left out of package.json's `files`, so the published office
+ * always keeps its terminals in process.
+ */
+async function buildPtyHost() {
+  await esbuild.build({
+    entryPoints: ['server/src/terminal/ptyHostMain.ts'],
+    bundle: true,
+    format: 'cjs',
+    minify: production,
+    sourcemap: !production,
+    platform: 'node',
+    outfile: 'dist/pty-host.js',
+    external: ['@lydell/node-pty', 'node-pty'],
+    define: versionDefine,
+    logLevel: 'silent',
+  });
 }
 
 main().catch((e) => {

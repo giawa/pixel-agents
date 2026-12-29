@@ -5,7 +5,10 @@ import os from 'os';
 import path from 'path';
 
 import { namespaceE2EPath } from '../run-config';
+import { initGitRepo } from './git';
+import { E2E_AGENT_LABEL } from './layout-seed';
 import { applyMockHomeEnv } from './mock-claude';
+import { removeTempDir } from './removeTempDir';
 
 const REPO_ROOT = path.join(__dirname, '../..');
 const VSCODE_PATH_FILE = path.join(REPO_ROOT, '.vscode-test/vscode-executable.txt');
@@ -37,10 +40,15 @@ export interface LaunchOptions {
    * Folder basenames to open as a multi-root workspace. When length > 1, a
    * `.code-workspace` listing these (as subdirs of the workspace) is opened
    * instead of a single folder, so `vscode.workspace.workspaceFolders.length > 1`
-   * and agents launched per-folder get a `folderName`. Length <= 1 is ignored
+   * and agents launched per-folder get a `directoryName`. Length <= 1 is ignored
    * (single-folder default is unchanged).
    */
   workspaceFolders?: string[];
+  /**
+   * Workspace folders (of `workspaceFolders`) to make git repos with one
+   * commit before VS Code opens, so their drawer rows offer a Worktree launch.
+   */
+  gitRepoFolders?: string[];
   /** Pre-seed `~/.pixel-agents/config.json` (written before the server reads it). */
   seedConfig?: unknown;
   /** Pre-seed `~/.pixel-agents/layout.json` (written before the panel loads). */
@@ -84,10 +92,12 @@ export async function launchVSCode(
   // write them now. layout.json must carry a high layoutRevision to survive the
   // bundled-default reset gate (server/src/layoutPersistence.ts).
   //
-  // config.json is ALWAYS seeded: every test wants alwaysShowLabels on (overlay
-  // text is only assertable when labels render without hover), so the e2e
-  // baseline enables it in both namespaces instead of each test clicking
-  // through the Settings modal. Missing keys are filled with product defaults
+  // config.json is ALWAYS seeded: every test wants labels at rest in every
+  // status (overlay text is only assertable when labels render without hover),
+  // so the e2e baseline sets it (E2E_AGENT_LABEL) in both namespaces instead of each test clicking
+  // through the Settings modal. The host Directories are shown for the same
+  // reason: the product hides them by default, and the launch helpers click a
+  // workspace folder's drawer row. Missing keys are filled with product defaults
   // by server/src/configPersistence.ts. Tests override via opts.seedConfig
   // (buildSeedConfig in layout-seed.ts carries the same baseline).
   const paDir = path.join(tmpHome, '.pixel-agents');
@@ -97,9 +107,12 @@ export async function launchVSCode(
   // overlaying the office UI no test expects to be covered. The consent specs
   // opt out via opts.seedConfig — they are the only ones that want the dialog.
   const seedConfig = opts.seedConfig ?? {
-    vscode: { alwaysShowLabels: true },
-    standalone: { alwaysShowLabels: true },
+    vscode: { agentLabel: E2E_AGENT_LABEL, showHostDirectories: true },
+    standalone: { agentLabel: E2E_AGENT_LABEL, showHostDirectories: true },
     hooksConsent: { claude: 'granted' },
+    // The Pixel Office MCP's first-run ask answered too (launches get no
+    // --mcp-config); its own specs are standalone.
+    officeMcpConsent: 'declined',
   };
   fs.writeFileSync(path.join(paDir, 'config.json'), JSON.stringify(seedConfig, null, 2));
   if (opts.seedLayout !== undefined) {
@@ -166,6 +179,7 @@ export async function launchVSCode(
     const folderEntries = multiRootFolders.map((name) => {
       const folderDir = path.join(workspaceDir, name);
       fs.mkdirSync(folderDir, { recursive: true });
+      if (opts.gitRepoFolders?.includes(name)) initGitRepo(folderDir);
       const resolved =
         IS_WINDOWS || process.platform === 'darwin' ? fs.realpathSync.native(folderDir) : folderDir;
       return { path: resolved };
@@ -180,17 +194,19 @@ export async function launchVSCode(
 
   // macOS: create a temporary keychain so the OS doesn't show "Keychain Not Found" dialog.
   // The isolated HOME has no keychain, and VS Code/Electron's safeStorage triggers a system prompt.
+  // Every `security` call runs with HOME=tmpHome: create-keychain adds the new
+  // keychain to the search list of whichever HOME it runs under, so run with
+  // the real HOME it lands in the developer's own list, and any run that dies
+  // before cleanup leaves a dead entry there for good.
   if (process.platform === 'darwin') {
     const keychainDir = path.join(tmpHome, 'Library', 'Keychains');
     fs.mkdirSync(keychainDir, { recursive: true });
     const keychainPath = path.join(keychainDir, 'login.keychain-db');
+    const isolated = { stdio: 'ignore' as const, env: { ...process.env, HOME: tmpHome } };
     try {
       const { execSync } = require('child_process');
-      execSync(`security create-keychain -p "" "${keychainPath}"`, { stdio: 'ignore' });
-      execSync(`security default-keychain -s "${keychainPath}"`, {
-        stdio: 'ignore',
-        env: { ...process.env, HOME: tmpHome },
-      });
+      execSync(`security create-keychain -p "" "${keychainPath}"`, isolated);
+      execSync(`security default-keychain -s "${keychainPath}"`, isolated);
     } catch (error) {
       // Keychain creation is non-fatal (the safeStorage dialog may or may not block tests),
       // but we want a breadcrumb when CI starts failing in mysterious ways.
@@ -252,6 +268,9 @@ export async function launchVSCode(
     'workbench.panel.defaultLocation': 'left',
     'pixel-agents.autoShowPanel': true,
     'terminal.integrated.defaultLocation': 'editor',
+    // Killing an agent's terminal from VS Code (the worktrees spec) must not
+    // stop on a "terminate the running process?" confirmation.
+    'terminal.integrated.confirmOnKill': 'never',
     'workbench.activityBar.location': 'hidden',
     'workbench.startupEditor': 'none',
     'workbench.editor.empty.hint': 'hidden',
@@ -393,13 +412,16 @@ export async function launchVSCode(
       try {
         const keychainPath = path.join(tmpHome, 'Library', 'Keychains', 'login.keychain-db');
         const { execSync } = require('child_process');
-        execSync(`security delete-keychain "${keychainPath}"`, { stdio: 'ignore' });
+        execSync(`security delete-keychain "${keychainPath}"`, {
+          stdio: 'ignore',
+          env: { ...process.env, HOME: tmpHome },
+        });
       } catch {
         // keychain may not exist or already be removed
       }
     }
     try {
-      fs.rmSync(tmpBase, { recursive: true, force: true });
+      removeTempDir(tmpBase);
     } catch {
       // ignore cleanup errors
     }

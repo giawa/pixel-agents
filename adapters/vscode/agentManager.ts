@@ -4,21 +4,37 @@ import * as path from 'path';
 import * as vscode from 'vscode';
 
 import type { StateAdapter } from '../../core/src/adapter.js';
+import type { Directory } from '../../core/src/messages.js';
+import type { PersistedAgent } from '../../core/src/schemas.js';
 import { resendAgentActivity } from '../../server/src/agentActivityResend.js';
+import { existingAgentNicknames, existingAgentWorktrees } from '../../server/src/agentMessages.js';
+import {
+  isPersistedSpawnChild,
+  restoredAgentInit,
+  toPersistedAgent,
+} from '../../server/src/agentPersistence.js';
+import { createAgentState } from '../../server/src/agentState.js';
 import { AgentStateStore } from '../../server/src/agentStateStore.js';
-import { DEFAULT_MAX_CONTEXT_TOKENS, JSONL_POLL_INTERVAL_MS } from '../../server/src/constants.js';
+import { JSONL_POLL_INTERVAL_MS, RESUME_FALLBACK_POLLS } from '../../server/src/constants.js';
+import { clearContextUsage } from '../../server/src/contextUsage.js';
 import {
   ensureProjectScan,
   readNewLines,
-  reassignAgentToFile,
   startFileWatching,
 } from '../../server/src/fileWatcher.js';
 import { loadLayout } from '../../server/src/layoutPersistence.js';
+import { type AgentMcpAccess, officeMcpLaunchExtras } from '../../server/src/mcp/officeMcp.js';
 import { assignPaletteIfNeeded } from '../../server/src/paletteAssigner.js';
 import { CLAUDE_TERMINAL_NAME_PREFIX } from '../../server/src/providers/hook/claude/constants.js';
 import { claudeProvider } from '../../server/src/providers/index.js';
+import { adoptResumedTranscript } from '../../server/src/resumedTranscript.js';
+import { sessionMarkersUnset } from '../../server/src/terminal/terminalEnv.js';
 import { cancelPermissionTimer, cancelWaitingTimer } from '../../server/src/timerManager.js';
-import type { AgentState, PersistedAgent } from '../../server/src/types.js';
+import { transcriptFileName, transcriptSuffix } from '../../server/src/transcriptNames.js';
+import type { AgentState } from '../../server/src/types.js';
+import { visitSnapshot } from '../../server/src/visits.js';
+import { retireWorktreesLeftBy } from '../../server/src/worktreeLeave.js';
+import { savedOccupant, type WorktreeOccupant } from '../../server/src/worktreeOccupancy.js';
 
 export function getProjectDirPath(cwd?: string): string {
   // Fall back to home directory when no workspace folder is open (common on Linux/macOS
@@ -34,6 +50,58 @@ export function getProjectDirPath(cwd?: string): string {
   return projectDir;
 }
 
+/** A word of a command typed into the user's shell: as is when it holds
+ *  only characters no shell treats specially (every word a launch has types
+ *  exactly as before), else double-quoted, which keeps a space inside one
+ *  word in sh, zsh, cmd and PowerShell alike (a `--mcp-config` path under a
+ *  home folder with a space in it). It does not stop `$` expanding: none of
+ *  our words holds one. */
+function shellWord(word: string): string {
+  return /^[\w@%+=:,./\\-]+$/.test(word) ? word : `"${word}"`;
+}
+
+/** What a launch asks for, beyond the runtime it registers with. */
+export interface LaunchTerminalOptions {
+  /** The Directory launched into, as the launch request named it (resolved by
+   *  the caller): the agent's name, its default characters and, through the
+   *  name, its Area seating. Never derived here from the folder it runs in. */
+  directory?: Directory;
+  /** The folder the terminal runs in; absent = the Directory's path, else the
+   *  first workspace folder, else home. It need not be the Directory's path. */
+  cwd?: string;
+  /** Skip every permission prompt: the host's persisted Permission mode skip
+   *  (never a per-launch choice). */
+  bypassPermissions?: boolean;
+  /** Keep the panel on Pixel Agents instead of showing the terminal. */
+  suppressShow?: boolean;
+  /** The character picked from the roster (a palette index); absent = the
+   *  launch Directory's default characters, else a random pick. */
+  palette?: number;
+  /** The Worktree `cwd` is, when the launch made one: its agent wears the
+   *  marker and branch (still named after `directory`), and the terminal
+   *  closing applies the leave rules to it. */
+  worktree?: AgentState['worktree'];
+  /** The new session's id, when the caller already chose it (a Worktree
+   *  records the session it was made for). Absent = a fresh UUID. */
+  sessionId?: string;
+  /** The Pixel Office MCP: with the user's consent, the agent is launched
+   *  with `--mcp-config <its own file>` (a token minted for it alone). */
+  mcp?: AgentMcpAccess;
+  /** The Guide's asks: its first message (the CLI's starting
+   *  prompt), Nickname, permission mode, and the Pixel Office MCP tools it may
+   *  call without a prompt (only with the MCP given). The drawer asks none;
+   *  its `bypassPermissions` / `permissionMode` are the host's Permission mode
+   *  as core's `launchPermissions` maps it. */
+  firstMessage?: string;
+  nickname?: string;
+  permissionMode?: string;
+  /** The model the CLI runs (the Guide's). */
+  model?: string;
+  preapprovedMcpTools?: readonly string[];
+  /** A plugin folder this session alone loads (the tutorial's onboarding skill). */
+  pluginDir?: string;
+}
+
 export async function launchNewTerminal(
   nextAgentIdRef: { current: number },
   nextTerminalIndexRef: { current: number },
@@ -47,20 +115,37 @@ export async function launchNewTerminal(
   jsonlPollTimers: Map<number, ReturnType<typeof setInterval>>,
   projectScanTimerRef: { current: ReturnType<typeof setInterval> | null },
   persistAgents: () => void,
-  folderPath?: string,
-  bypassPermissions?: boolean,
-  suppressShow?: boolean,
-): Promise<void> {
+  {
+    directory,
+    cwd: launchCwd,
+    bypassPermissions,
+    suppressShow,
+    palette,
+    worktree,
+    sessionId: chosenSessionId,
+    mcp,
+    firstMessage,
+    nickname,
+    permissionMode,
+    model,
+    preapprovedMcpTools,
+    pluginDir,
+  }: LaunchTerminalOptions = {},
+): Promise<number> {
   const folders = vscode.workspace.workspaceFolders;
   // Use home directory as fallback cwd when no workspace is open (common on Linux/macOS).
   // This ensures the terminal starts in a predictable location that matches the project
   // dir hash Claude Code will use for JSONL transcript files.
-  const cwd = folderPath || folders?.[0]?.uri.fsPath || os.homedir();
+  const cwd = launchCwd || directory?.path || folders?.[0]?.uri.fsPath || os.homedir();
   const isMultiRoot = !!(folders && folders.length > 1);
   const idx = nextTerminalIndexRef.current++;
   const terminal = vscode.window.createTerminal({
     name: `${CLAUDE_TERMINAL_NAME_PREFIX} #${idx}`,
     cwd,
+    // A VS Code started from inside a CLI session lends that session's markers
+    // to every terminal: unset them (null = unset), or the agent runs as a
+    // child of that session (Claude Code then saves no transcript).
+    env: sessionMarkersUnset(claudeProvider, process.env),
   });
   // When suppressShow is set (auto-spawn + autoShowPanel), keep the panel view
   // on Pixel Agents instead of switching to Terminal. Claude Code still runs
@@ -70,59 +155,74 @@ export async function launchNewTerminal(
     terminal.show();
   }
 
-  const sessionId = crypto.randomUUID();
-  const launch = claudeProvider.buildLaunchCommand?.(sessionId, cwd, { bypassPermissions });
+  const sessionId = chosenSessionId ?? crypto.randomUUID();
+  // Before the token is minted: nothing between it and the agent joining the
+  // store throws, so a token never outlives a launch that didn't happen.
+  const projectDir = getProjectDirPath(cwd);
+  // The id first: the Pixel Office MCP mints its token for this agent (the
+  // file's path on the command line, never the token).
+  const id = nextAgentIdRef.current++;
+  const mcpConfig = mcp?.configFor(id);
+  const launch = claudeProvider.buildLaunchCommand?.(sessionId, cwd, {
+    bypassPermissions,
+    mcpConfig,
+    permissionMode,
+    model,
+    prompt: firstMessage,
+    ...officeMcpLaunchExtras(mcpConfig, preapprovedMcpTools, pluginDir),
+  });
   if (!launch) {
+    mcp?.revoke(id);
     throw new Error('claudeProvider.buildLaunchCommand is not implemented');
   }
-  terminal.sendText([launch.command, ...launch.args].join(' '));
-
-  const projectDir = getProjectDirPath(cwd);
+  terminal.sendText([launch.command, ...launch.args].map(shellWord).join(' '));
 
   // Pre-register expected JSONL file so project scan won't treat it as a /clear file
-  const expectedFile = path.join(projectDir, `${sessionId}.jsonl`);
+  const suffix = transcriptSuffix(claudeProvider.sessionFilePattern);
+  const expectedFile = path.join(
+    projectDir,
+    transcriptFileName(sessionId, claudeProvider.sessionFilePattern),
+  );
   knownJsonlFiles.add(expectedFile);
 
   // Create agent immediately (before JSONL file exists)
-  const id = nextAgentIdRef.current++;
-  // areaMappings is keyed by WorkspaceFolder.name, which can differ from the dir
-  // basename, so seat placement needs that name. Pick the most specific containing
-  // folder (longest path wins for nested folders).
+  // The character's origin label, and the key areaMappings is looked up by.
+  //
+  // A launch the office aimed at a Directory (the caller resolved it from the
+  // launch request) wears that Directory's name as the user wrote it, so
+  // "Side Project" doesn't come out as "side-project" and the Areas assigned
+  // to it in the modal match.
+  //
+  // Everything else keeps the old multi-root rule: the most specific containing
+  // workspace folder (longest path wins for nested folders), and nothing at all
+  // in a single-root window, where an origin label would say what the whole
+  // office already says.
+  const chosenDirectoryName = directory?.name;
   const owningFolder = (folders ?? [])
     .filter((f) => cwd === f.uri.fsPath || cwd.startsWith(f.uri.fsPath + path.sep))
     .sort((a, b) => b.uri.fsPath.length - a.uri.fsPath.length)[0];
-  const folderName = isMultiRoot
-    ? (owningFolder?.name ?? (cwd ? path.basename(cwd) : undefined))
-    : undefined;
-  const agent: AgentState = {
+  const directoryName =
+    chosenDirectoryName ??
+    (isMultiRoot ? (owningFolder?.name ?? (cwd ? path.basename(cwd) : undefined)) : undefined);
+  const agent = createAgentState({
     id,
     sessionId,
     terminalRef: terminal,
     isExternal: false,
     projectDir,
     jsonlFile: expectedFile,
-    fileOffset: 0,
-    lineBuffer: '',
-    activeToolIds: new Set(),
-    activeToolStatuses: new Map(),
-    activeToolNames: new Map(),
-    activeSubagentToolIds: new Map(),
-    activeSubagentToolNames: new Map(),
-    backgroundAgentToolIds: new Set(),
-    isWaiting: false,
-    permissionSent: false,
-    hadToolsInTurn: false,
-    lastDataAt: 0,
-    linesProcessed: 0,
-    seenUnknownRecordTypes: new Set(),
-    folderName,
-    hookDelivered: false,
-    contextTokens: 0,
-    maxContextTokens: DEFAULT_MAX_CONTEXT_TOKENS,
-  };
+    directoryName,
+    worktree,
+    nickname,
+    // Where its session runs: a hook naming this folder is no move.
+    cwd,
+  });
 
-  assignPaletteIfNeeded(agent, agents);
+  // Only a launch the office aimed at a Directory wears its defaults.
+  assignPaletteIfNeeded(agent, agents, { picked: palette, directory });
   agents.set(id, agent);
+  // A fresh session starts with an empty context: a full gauge from the spawn on.
+  clearContextUsage(id, agents);
   activeAgentIdRef.current = id;
   persistAgents();
   console.log(`[Pixel Agents] Terminal: Agent ${id} - created for terminal ${terminal.name}`);
@@ -164,13 +264,13 @@ export async function launchNewTerminal(
           permissionTimers,
         );
         readNewLines(id, agents, waitingTimers, permissionTimers);
-      } else if (pollCount === 10) {
-        // After 10s of polling, warn with path details to help diagnose path encoding mismatches
+      } else if (pollCount === RESUME_FALLBACK_POLLS) {
+        // After RESUME_FALLBACK_POLLS polls, warn with path details to help diagnose path encoding mismatches
         const dirExists = fs.existsSync(projectDir);
         let dirContents = '';
         if (dirExists) {
           try {
-            const files = fs.readdirSync(projectDir).filter((f) => f.endsWith('.jsonl'));
+            const files = fs.readdirSync(projectDir).filter((f) => f.endsWith(suffix));
             dirContents =
               files.length > 0
                 ? `Dir has ${files.length} JSONL file(s): ${files.slice(0, 3).join(', ')}${files.length > 3 ? '...' : ''}`
@@ -182,41 +282,26 @@ export async function launchNewTerminal(
           dirContents = 'Dir does not exist';
         }
         console.warn(
-          `[Pixel Agents] Terminal: Agent ${id} - JSONL file not found after 10s. ` +
+          `[Pixel Agents] Terminal: Agent ${id} - JSONL file not found after ${(RESUME_FALLBACK_POLLS * JSONL_POLL_INTERVAL_MS) / 1000}s. ` +
             `Expected: ${agent.jsonlFile}. ${dirContents}`,
         );
-      } else if (pollCount > 10) {
+      } else if (pollCount > RESUME_FALLBACK_POLLS) {
         // Possible /resume: terminal started a different session than expected.
         // Check every tick for a file modified after the agent was created.
         try {
-          const trackedFiles = new Set([...agents.values()].map((a) => path.resolve(a.jsonlFile)));
-          const candidates = fs
-            .readdirSync(projectDir)
-            .filter((f) => f.endsWith('.jsonl'))
-            .map((f) => {
-              const full = path.join(projectDir, f);
-              return { file: full, mtime: fs.statSync(full).mtimeMs };
-            })
-            .filter((c) => !trackedFiles.has(path.resolve(c.file)) && c.mtime > createdAt)
-            .sort((a, b) => b.mtime - a.mtime); // newest first
-
-          if (candidates.length > 0) {
-            console.log(
-              `[Pixel Agents] Terminal: Agent ${id} - /resume detected, reassigning to ${path.basename(candidates[0].file)}`,
-            );
-            clearInterval(pollTimer);
-            jsonlPollTimers.delete(id);
-            reassignAgentToFile(
-              id,
-              candidates[0].file,
-              agents,
-              fileWatchers,
-              pollingTimers,
-              waitingTimers,
-              permissionTimers,
-              persistAgents,
-            );
-          }
+          adoptResumedTranscript({
+            id,
+            store: agents,
+            projectDir,
+            since: createdAt,
+            sessionFilePattern: claudeProvider.sessionFilePattern,
+            timers: { fileWatchers, pollingTimers, waitingTimers, permissionTimers },
+            persist: persistAgents,
+            stopPolling: () => {
+              clearInterval(pollTimer);
+              jsonlPollTimers.delete(id);
+            },
+          });
         } catch {
           /* ignore scan errors */
         }
@@ -226,6 +311,7 @@ export async function launchNewTerminal(
     }
   }, JSONL_POLL_INTERVAL_MS);
   jsonlPollTimers.set(id, pollTimer);
+  return id;
 }
 
 export function removeAgent(
@@ -276,25 +362,8 @@ export function removeAgent(
 export function persistAgents(agents: AgentStateStore, adapter: StateAdapter): void {
   const persisted: PersistedAgent[] = [];
   for (const agent of agents.values()) {
-    // Background-spawn children are derived state — never persisted (the 1s
-    // scan re-materializes them from sidecars after a restore).
-    if (agent.spawnToolUseId) continue;
-    persisted.push({
-      id: agent.id,
-      sessionId: agent.sessionId,
-      terminalName: agent.terminalRef?.name ?? '',
-      isExternal: agent.isExternal || undefined,
-      jsonlFile: agent.jsonlFile,
-      projectDir: agent.projectDir,
-      folderName: agent.folderName,
-      teamName: agent.teamName,
-      agentName: agent.agentName,
-      isTeamLead: agent.isTeamLead,
-      leadAgentId: agent.leadAgentId,
-      teamUsesTmux: agent.teamUsesTmux,
-      backgroundAgentToolIds:
-        agent.backgroundAgentToolIds.size > 0 ? [...agent.backgroundAgentToolIds] : undefined,
-    });
+    const p = toPersistedAgent(agent);
+    if (p) persisted.push(p);
   }
   adapter.saveAgents(persisted);
 }
@@ -327,6 +396,9 @@ export function restoreAgents(
   // webviewReady) must not be culled by this restore-time grace period, since
   // their JSONL may still be on its way (heuristic /resume path waits ~11s).
   const justRestoredTerminalIds: number[] = [];
+  // The Worktrees of saved terminal agents whose terminal is gone: the leave
+  // rules apply to them once the store holds everyone who did come back.
+  const leftAgents: WorktreeOccupant[] = [];
 
   for (const p of persisted) {
     // Skip agents already in the map — prevents duplicate file watchers on re-entry
@@ -336,10 +408,7 @@ export function restoreAgents(
       continue;
     }
 
-    // Background-spawn children (a leadAgentId but no teamName) are derived
-    // state re-materialized by the 1s scan — never restored directly (also
-    // skips stale entries written by older builds that persisted them).
-    if (p.leadAgentId !== undefined && !p.teamName) continue;
+    if (isPersistedSpawnChild(p)) continue;
 
     let terminal: vscode.Terminal | undefined;
     const isExternal = p.isExternal ?? false;
@@ -354,46 +423,18 @@ export function restoreAgents(
     } else {
       // Terminal agents — find matching terminal by name
       terminal = liveTerminals.find((t) => t.name === p.terminalName);
-      if (!terminal) continue;
+      if (!terminal) {
+        // Its terminal closed while no window watched it: the agent left.
+        leftAgents.push(savedOccupant(p));
+        continue;
+      }
     }
 
-    const agent: AgentState = {
-      id: p.id,
-      sessionId: p.sessionId || path.basename(p.jsonlFile, '.jsonl'),
+    const agent = createAgentState({
+      ...restoredAgentInit(p),
       terminalRef: terminal,
       isExternal,
-      projectDir: p.projectDir,
-      jsonlFile: p.jsonlFile,
-      fileOffset: 0,
-      lineBuffer: '',
-      activeToolIds: new Set(),
-      activeToolStatuses: new Map(),
-      activeToolNames: new Map(),
-      activeSubagentToolIds: new Map(),
-      activeSubagentToolNames: new Map(),
-      // Live spawn ids survive the reload so the 1s scan can re-adopt the
-      // spawns' transcripts and the completion queue-op still matches.
-      backgroundAgentToolIds: new Set(p.backgroundAgentToolIds ?? []),
-      isWaiting: false,
-      permissionSent: false,
-      hadToolsInTurn: false,
-      lastDataAt: 0,
-      linesProcessed: 0,
-      seenUnknownRecordTypes: new Set(),
-      folderName: p.folderName,
-      hookDelivered: false,
-      contextTokens: 0,
-      maxContextTokens: DEFAULT_MAX_CONTEXT_TOKENS,
-      teamName: p.teamName,
-      agentName: p.agentName,
-      // A named agent is a teammate; never restore it as a lead (guards against
-      // state persisted before linkTeammates stopped promoting teammates).
-      isTeamLead: p.agentName ? undefined : p.isTeamLead,
-      leadAgentId: p.leadAgentId,
-      teamUsesTmux: p.teamUsesTmux,
-      palette: p.palette,
-      hueShift: p.hueShift,
-    };
+    });
 
     assignPaletteIfNeeded(agent, store);
     store.set(p.id, agent);
@@ -488,6 +529,8 @@ export function restoreAgents(
             permissionTimers,
             jsonlPollTimers,
           );
+          // Claude is no longer running there: the agent has left its Worktree.
+          void retireWorktreesLeftBy(store, agent);
         }
       }
     }, 10_000); // 10 seconds grace period
@@ -503,6 +546,7 @@ export function restoreAgents(
 
   // Re-persist cleaned-up list (removes entries whose terminals are gone)
   store.persist();
+  for (const left of leftAgents) void retireWorktreesLeftBy(store, left);
 
   // Start project scan for /clear detection
   if (restoredProjectDir) {
@@ -537,12 +581,12 @@ export function sendExistingAgents(
   // Include persisted palette/seatId from separate key
   const agentMeta = adapter.loadSeats();
 
-  // Include folderName and isExternal per agent
-  const folderNames: Record<number, string> = {};
+  // Include directoryName and isExternal per agent
+  const directoryNames: Record<number, string> = {};
   const externalAgents: Record<number, boolean> = {};
   for (const [id, agent] of agents) {
-    if (agent.folderName) {
-      folderNames[id] = agent.folderName;
+    if (agent.directoryName) {
+      directoryNames[id] = agent.directoryName;
     }
     if (agent.isExternal) {
       externalAgents[id] = true;
@@ -556,8 +600,10 @@ export function sendExistingAgents(
     type: 'existingAgents',
     agents: agentIds,
     agentMeta,
-    folderNames,
+    directoryNames,
     externalAgents,
+    worktrees: existingAgentWorktrees(agents),
+    nicknames: existingAgentNicknames(agents),
   });
   // Note: sendCurrentAgentStatuses is called separately AFTER layoutLoaded
   // so that agentStatus/agentToolStart messages arrive after characters are created.
@@ -569,6 +615,7 @@ export function sendCurrentAgentStatuses(
 ): void {
   if (!webview) return;
   resendAgentActivity((msg) => webview.postMessage(msg), agents);
+  for (const msg of visitSnapshot(agents)) void webview.postMessage(msg);
 }
 
 export function sendLayout(

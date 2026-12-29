@@ -2,6 +2,7 @@ import { useEffect } from 'react';
 
 import { KEY_CARPET_PICK } from '../constants.js';
 import type { EditorState } from '../office/editor/editorState.js';
+import { sectionKindOf } from '../office/editor/editorState.js';
 import { EditTool } from '../office/types.js';
 
 export function useEditorKeyboard(
@@ -20,14 +21,17 @@ export function useEditorKeyboard(
     const handler = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         // Multi-stage Esc: deselect item → close tool → deselect placed → close editor
-        if (editorState.activeTool === EditTool.FURNITURE_PICK) {
+        if (editorState.activeTool === EditTool.COLOR_PICK) {
+          // Armed colour eyedropper: back out to the tool that armed it.
+          editorState.endColorPick();
+        } else if (editorState.activeTool === EditTool.FURNITURE_PICK) {
           editorState.activeTool = EditTool.FURNITURE_PLACE;
           editorState.clearGhost();
         } else if (
           editorState.activeTool === EditTool.FURNITURE_PLACE &&
-          editorState.selectedFurnitureType !== ''
+          editorState.placing !== null
         ) {
-          editorState.selectedFurnitureType = '';
+          editorState.placing = null;
           editorState.clearGhost();
         } else if (editorState.activeTool === EditTool.CARPET_PICK) {
           // First Esc inside carpet sub-flow: drop pick → back to paint
@@ -36,8 +40,7 @@ export function useEditorKeyboard(
         } else if (editorState.activeTool === EditTool.CARPET_PAINT) {
           // Second Esc: close carpet sub-panel (back to furniture place)
           editorState.activeTool = EditTool.FURNITURE_PLACE;
-          editorState.carpetStrokeInitialLayout = null;
-          editorState.carpetDragErasing = null;
+          editorState.endStroke();
           editorState.clearGhost();
         } else if (
           editorState.activeTool === EditTool.AREA_PAINT &&
@@ -51,6 +54,9 @@ export function useEditorKeyboard(
           editorState.activeTool = EditTool.SELECT;
           editorState.areaDragErasing = null;
           editorState.clearGhost();
+        } else if (sectionKindOf(editorState.activeTool) && editorState.section) {
+          // First Esc with sections picked: drop the pick, keep the tool.
+          editorState.section = null;
         } else if (editorState.activeTool !== EditTool.SELECT) {
           editorState.activeTool = EditTool.SELECT;
           editorState.clearGhost();

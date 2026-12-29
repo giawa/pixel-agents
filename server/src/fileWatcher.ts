@@ -27,13 +27,15 @@ import type * as vscode from 'vscode';
 
 const debug = process.env.PIXEL_AGENTS_DEBUG !== '0';
 
-import type { HookProvider } from '../../core/src/provider.js';
+import type { HookProvider, SessionWhereabouts } from '../../core/src/provider.js';
 import type { TeamProvider } from '../../core/src/teamProvider.js';
 import type { ITerminalAdapter } from '../../core/src/terminalAdapter.js';
+import { agentForTranscript, findMovedTranscript } from './agentMoves.js';
+import { createAgentState } from './agentState.js';
 import type { AgentStateStore } from './agentStateStore.js';
+import { classifySpawn, spawnToolIdOfTask } from './backgroundSpawns.js';
 import {
   CLEAR_IDLE_THRESHOLD_MS,
-  DEFAULT_MAX_CONTEXT_TOKENS,
   EXTERNAL_ACTIVE_THRESHOLD_MS,
   EXTERNAL_SCAN_INTERVAL_MS,
   EXTERNAL_STALE_CHECK_INTERVAL_MS,
@@ -42,7 +44,7 @@ import {
   GLOBAL_SCAN_ACTIVE_MIN_SIZE,
   PROJECT_SCAN_INTERVAL_MS,
 } from './constants.js';
-import { seedContextUsage } from './contextUsage.js';
+import { clearContextUsage, seedContextUsage } from './contextUsage.js';
 import type { DismissalTracker } from './dismissalTracker.js';
 import { assignPaletteIfNeeded } from './paletteAssigner.js';
 import { pathsMatch } from './pathKey.js';
@@ -50,6 +52,14 @@ import type { SubagentWatch } from './subagentWatch.js';
 import { cancelPermissionTimer, cancelWaitingTimer, clearAgentActivity } from './timerManager.js';
 import { getHookProvider, processTranscriptLine } from './transcriptParser.js';
 import type { AgentState } from './types.js';
+import {
+  familyHashes,
+  isWorktreeFamilyDir,
+  seedWorktreeFamilyDirs,
+  worktreeAttribution,
+  worktreeFamilyDirs,
+} from './worktreeAttribution.js';
+import { carrySession } from './worktreeOccupancy.js';
 
 /** Dismissal tracker instance. Set once at startup via setDismissalTracker().
  *  Replaces the former module-global dismissedJsonlFiles, clearDismissedFiles,
@@ -85,6 +95,29 @@ let agentRemovalCallback: ((id: number) => void) | null = null;
 /** Register the agent removal callback. Called by PixelAgentsViewProvider. */
 export function setAgentRemovalCallback(cb: typeof agentRemovalCallback): void {
   agentRemovalCallback = cb;
+}
+
+/** Called when a scanner finds a known session's transcript somewhere other
+ *  than where its agent reads it, after that file vanished: the session moved
+ *  (agentMoves.ts). Injected by the runtime. */
+let agentMovedCallback: ((agentId: number, where: SessionWhereabouts) => void) | null = null;
+
+/** Register the moved-session callback (the runtime's relocateAgent). */
+export function setAgentMovedCallback(cb: typeof agentMovedCallback): void {
+  agentMovedCallback = cb;
+}
+
+/**
+ * Whether `file` is already an agent's transcript (agentMoves.ts
+ * `agentForTranscript`): its own, or one it moved to — which it then follows.
+ * Never adopted as a new session either way. False = no agent's: the usual
+ * adoption checks apply.
+ */
+function claimedByAgent(file: string, agents: AgentStateStore): boolean {
+  const known = agentForTranscript(agents, file);
+  if (!known) return false;
+  if (known.moved) agentMovedCallback?.(known.agentId, { transcriptPath: file });
+  return true;
 }
 
 /** Dependencies for per-agent /clear detection in readNewLines polling.
@@ -153,16 +186,9 @@ export function startFileWatching(
         // The main scanner does NOT add non-adopted files to knownJsonlFiles,
         // so /clear files remain findable here.
         for (const file of dirFiles) {
+          if (claimedByAgent(file, agents)) continue;
           if (deps.knownJsonlFiles.has(file)) continue;
           if (dismissalTracker!.isDismissed(file)) continue;
-          let tracked = false;
-          for (const a of agents.values()) {
-            if (pathsMatch(a.jsonlFile, file)) {
-              tracked = true;
-              break;
-            }
-          }
-          if (tracked) continue;
           // Content-based /clear detection: only claim files with the /clear command
           // record. Dropped "last-prompt" check because it also appears in --resume
           // sessions. "/clear</command-name>" is specific to /clear (~1.5KB in file).
@@ -254,14 +280,25 @@ export function readNewLines(
 // Track all project directories to scan (supports multi-root workspaces)
 const trackedProjectDirs = new Set<string>();
 
-/** Check if a project dir is tracked by the workspace scanner. */
-export function isTrackedProjectDir(dir: string): boolean {
+/** Check if a project dir is tracked by the workspace scanner. A scan that
+ *  asks for many dirs computes `hashes` (familyHashes) once and passes it. */
+export function isTrackedProjectDir(
+  dir: string,
+  hashes: ReadonlySet<string> = familyHashes(trackedProjectDirs),
+): boolean {
   if (trackedProjectDirs.has(dir)) return true;
   // Case-insensitive fallback for Windows (drive letter casing: c:\ vs C:\)
   for (const tracked of trackedProjectDirs) {
     if (pathsMatch(tracked, dir)) return true;
   }
-  return false;
+  // A worktree of a tracked dir or of a Directory (ours or Claude's own):
+  // its sessions are that Directory's, adopted without Watch All Sessions.
+  return isWorktreeFamilyDir(dir, hashes);
+}
+
+/** Every worktree project dir of the tracked dirs and the Directories now. */
+function currentFamilyDirs(hashes = familyHashes(trackedProjectDirs)): string[] {
+  return worktreeFamilyDirs(hookProvider?.getAllSessionRoots?.() ?? [], hashes, trackedProjectDirs);
 }
 
 /**
@@ -391,6 +428,7 @@ export function scanForNewJsonlFiles(
   }
 
   for (const file of files) {
+    if (claimedByAgent(file, agents)) continue;
     if (knownJsonlFiles.has(file)) continue;
 
     // Main scanner does NOT do /clear detection. /clear is handled per-agent
@@ -505,7 +543,7 @@ function adoptTerminalForFile(
   } catch {
     /* start from beginning if stat fails */
   }
-  const agent: AgentState = {
+  const agent = createAgentState({
     id,
     sessionId,
     terminalRef: terminal,
@@ -513,23 +551,7 @@ function adoptTerminalForFile(
     projectDir,
     jsonlFile,
     fileOffset,
-    lineBuffer: '',
-    activeToolIds: new Set(),
-    activeToolStatuses: new Map(),
-    activeToolNames: new Map(),
-    activeSubagentToolIds: new Map(),
-    activeSubagentToolNames: new Map(),
-    backgroundAgentToolIds: new Set(),
-    isWaiting: false,
-    permissionSent: false,
-    hadToolsInTurn: false,
-    lastDataAt: 0,
-    linesProcessed: 0,
-    seenUnknownRecordTypes: new Set(),
-    hookDelivered: false,
-    contextTokens: 0,
-    maxContextTokens: DEFAULT_MAX_CONTEXT_TOKENS,
-  };
+  });
 
   assignPaletteIfNeeded(agent, agents);
   agents.set(id, agent);
@@ -608,17 +630,20 @@ export function setHookProvider(provider: HookProvider): void {
 }
 
 /**
- * Resolves an external agent's `cwd`/`projectDir` to its `WorkspaceFolder.name` —
- * the label the Areas UI keys on. Registered by the VS Code adapter; unset in
- * standalone, which falls back to basename.
+ * Resolves an external agent's `cwd`/`projectDir` to its Directory name —
+ * the label the Areas UI keys on. Registered by the VS Code adapter (which maps
+ * it to a workspace folder name); unset in standalone, which falls back to basename.
  */
-export type FolderNameResolver = (ctx: { cwd?: string; projectDir?: string }) => string | undefined;
+export type DirectoryNameResolver = (ctx: {
+  cwd?: string;
+  projectDir?: string;
+}) => string | undefined;
 
-let folderNameResolver: FolderNameResolver | null = null;
+let directoryNameResolver: DirectoryNameResolver | null = null;
 
-/** Register the host's cwd/projectDir → WorkspaceFolder.name resolver (VS Code only). */
-export function setFolderNameResolver(resolver: FolderNameResolver): void {
-  folderNameResolver = resolver;
+/** Register the host's cwd/projectDir → Directory name resolver (VS Code only). */
+export function setDirectoryNameResolver(resolver: DirectoryNameResolver): void {
+  directoryNameResolver = resolver;
 }
 
 /**
@@ -648,14 +673,15 @@ export function scanForTeammateFiles(
   // teamName lets the provider also find new-style teammates: independent
   // top-level sessions tagged with the team, not files under the lead's dir.
   const teammates = teamProvider.discoverTeammates(projectDir, sessionId, parentAgent?.teamName);
+  const parentLive = parentAgent ? liveSpawnToolIds(parentAgent) : null;
 
-  const parentLiveSpawnIds = parentAgent ? liveSpawnToolIds(parentAgent) : null;
-  for (const { jsonlPath: file, teammateName, sessionId: ownSessionId, toolUseId } of teammates) {
-    // Live-spawn sidecars (they carry the lead's spawn toolUseId) belong to
-    // scanForBackgroundAgentFiles, which classifies them by name: named
-    // background -> teammate, everything else -> watched sub-agent. Adopting
-    // them here would race that classification and mint a spurious teammate.
-    if (toolUseId && parentLiveSpawnIds?.has(toolUseId)) continue;
+  for (const teammate of teammates) {
+    const { jsonlPath: file, teammateName, sessionId: ownSessionId } = teammate;
+    // Live-spawn sidecars belong to scanForBackgroundAgentFiles, which
+    // classifies them by name: named background -> teammate, everything else
+    // -> watched sub-agent. Adopting them here would race that classification
+    // and mint a spurious teammate.
+    if (parentAgent && parentLive && liveSpawnToolIdOf(parentAgent, parentLive, teammate)) continue;
     if (knownTeammateFiles.has(file)) continue;
 
     // Also check if any existing agent already tracks this file
@@ -716,43 +742,29 @@ export function scanForTeammateFiles(
     const id = nextAgentIdRef.current++;
     // Read from start -- teammate JSONL is usually small and we want full tool history
     // New-style teammates carry their own session id; inline teammates share the lead's.
-    const agent: AgentState = {
+    const agent = createAgentState({
       id,
       sessionId: ownSessionId ?? sessionId,
-      terminalRef: undefined,
       isExternal: true,
       projectDir,
       jsonlFile: file,
-      fileOffset: 0,
-      lineBuffer: '',
-      activeToolIds: new Set(),
-      activeToolStatuses: new Map(),
-      activeToolNames: new Map(),
-      activeSubagentToolIds: new Map(),
-      activeSubagentToolNames: new Map(),
-      backgroundAgentToolIds: new Set(),
-      isWaiting: false,
-      permissionSent: false,
-      hadToolsInTurn: false,
       // Keep hookDelivered false: teammates need JSONL-based tool tracking
       // (agentToolStart messages). Permission events are routed from the lead's
       // hooks via handlePermissionRequest forwarding.
       hookDelivered: false,
       lastDataAt: Date.now(),
-      linesProcessed: 0,
-      seenUnknownRecordTypes: new Set(),
-      contextTokens: 0,
-      maxContextTokens: DEFAULT_MAX_CONTEXT_TOKENS,
       // Agent Teams fields
       agentName: teammateName,
       leadAgentId: parentAgentId,
       teamName: parentAgent?.teamName,
       teamUsesTmux: parentAgent?.teamUsesTmux,
-    };
+      // A Teammate works on its Lead's branch: it wears the Lead's Worktree.
+      worktree: parentAgent?.worktree,
+    });
 
     if (parentAgent?.palette !== undefined) {
       agent.palette = parentAgent.palette;
-      agent.hueShift = parentAgent.hueShift ?? 0;
+      agent.repeat = parentAgent.repeat ?? 0;
     } else {
       assignPaletteIfNeeded(agent, agents);
     }
@@ -785,13 +797,13 @@ export function scanForTeammateFiles(
   }
 }
 
-/** All of a lead's LIVE spawn tool ids: background spawns (kept alive past
- *  their tool_result, until the completion queue-operation) plus still-open
+/** A lead's LIVE spawn tool ids: its background spawns (kept alive past their
+ *  tool_result, until the completion queue-operation) and its still-open
  *  foreground spawn tools (Agent run_in_background:false — same sidecar shape
- *  on current harnesses, closes with its tool_result). Sidecars matching any
- *  of these belong to the background-agent flow, not teammate discovery. */
+ *  on current harnesses, closes with its tool_result). Sidecars of live spawns
+ *  belong to the background-agent flow, not teammate discovery. */
 function liveSpawnToolIds(lead: AgentState): Set<string> {
-  const ids = new Set(lead.backgroundAgentToolIds);
+  const ids = new Set(lead.backgroundSpawns.keys());
   for (const toolId of lead.activeToolIds) {
     const toolName = lead.activeToolNames.get(toolId);
     if (toolName && hookProvider?.subagentToolNames.has(toolName)) {
@@ -799,6 +811,18 @@ function liveSpawnToolIds(lead: AgentState): Set<string> {
     }
   }
   return ids;
+}
+
+/** The live spawn tool a discovered transcript runs under: its own spawn's,
+ *  or, for an agent revived by SendMessage, the SendMessage call's — found by
+ *  the agent's task id, since its sidecar still names the original spawn. */
+function liveSpawnToolIdOf(
+  lead: AgentState,
+  live: Set<string>,
+  entry: { toolUseId?: string; taskId?: string },
+): string | undefined {
+  if (entry.toolUseId && live.has(entry.toolUseId)) return entry.toolUseId;
+  return entry.taskId ? spawnToolIdOfTask(lead.backgroundSpawns, entry.taskId) : undefined;
 }
 
 /**
@@ -819,8 +843,8 @@ function liveSpawnToolIds(lead: AgentState): Set<string> {
  *   spawn's transcript is watched in the SHADOW store so its live activity
  *   reaches the sub-character via subagentToolStart/Done translation.
  *
- * The anti-spurious gate is the sidecar's toolUseId matching one of the
- * lead's LIVE backgroundAgentToolIds (instead of the teamName gate real teams
+ * The anti-spurious gate is the sidecar matching one of the lead's LIVE
+ * spawns, by toolUseId or task id (instead of the teamName gate real teams
  * use): only transcripts belonging to a currently-running background spawn
  * are adopted. Completion (queue-operation on the lead) removes both kinds.
  */
@@ -838,17 +862,20 @@ export function scanForBackgroundAgentFiles(
   if (!teamProvider) return;
   const lead = agents.get(leadId);
   if (!lead || !lead.sessionId || !lead.projectDir) return;
-  const liveSpawnIds = liveSpawnToolIds(lead);
-  if (liveSpawnIds.size === 0) return;
+  const live = liveSpawnToolIds(lead);
+  if (live.size === 0) return;
 
   const entries = teamProvider.discoverTeammates(lead.projectDir, lead.sessionId);
-  for (const entry of entries) {
-    if (!entry.toolUseId || !liveSpawnIds.has(entry.toolUseId)) continue;
+  for (const sidecar of entries) {
+    // The spawn is known by its LIVE tool id: the SendMessage call that
+    // revived it, when the sidecar's own spawn is long gone.
+    const spawnToolId = liveSpawnToolIdOf(lead, live, sidecar);
+    if (!spawnToolId) continue;
 
-    let alreadyTracked = subagentWatch?.isWatching(entry.jsonlPath) ?? false;
+    let alreadyTracked = subagentWatch?.isWatching(sidecar.jsonlPath) ?? false;
     if (!alreadyTracked) {
       for (const a of agents.values()) {
-        if (pathsMatch(a.jsonlFile, entry.jsonlPath)) {
+        if (pathsMatch(a.jsonlFile, sidecar.jsonlPath)) {
           alreadyTracked = true;
           break;
         }
@@ -856,59 +883,40 @@ export function scanForBackgroundAgentFiles(
     }
     if (alreadyTracked) continue;
 
-    // Foreground spawns (Agent run_in_background:false — the tool stays open
-    // for the whole run) write the same sidecar shape. They are within-turn
-    // work whatever the sidecar says: watch them, never seat them.
-    const isForeground = !lead.backgroundAgentToolIds.has(entry.toolUseId);
-
-    if (!entry.name || isForeground) {
-      // Unnamed spawn = Sub-agent: keep the Subtask character, watch the
-      // transcript in the shadow store for live activity. No agentCreated, no
-      // subagentClear, no persistence.
+    const kind = classifySpawn(lead, spawnToolId, !!sidecar.name);
+    if (kind === 'wait') continue;
+    if (kind === 'subagent') {
+      // Sub-agent: keep the Subtask character, watch the transcript in the
+      // shadow store for live activity. No agentCreated, no subagentClear, no
+      // persistence.
       subagentWatch?.watch(lead, leadId, {
-        jsonlPath: entry.jsonlPath,
-        toolUseId: entry.toolUseId,
+        jsonlPath: sidecar.jsonlPath,
+        toolUseId: spawnToolId,
       });
       continue;
     }
 
     // Named spawn = Teammate.
     const id = nextAgentIdRef.current++;
-    const agent: AgentState = {
+    const agent = createAgentState({
       id,
       // In-process: shares the lead's session (like an inline teammate). Never
       // registered with the session router -- it would overwrite the lead.
       sessionId: lead.sessionId,
-      terminalRef: undefined,
       isExternal: true,
       projectDir: lead.projectDir,
-      jsonlFile: entry.jsonlPath,
-      fileOffset: 0,
-      lineBuffer: '',
-      activeToolIds: new Set(),
-      activeToolStatuses: new Map(),
-      activeToolNames: new Map(),
-      activeSubagentToolIds: new Map(),
-      activeSubagentToolNames: new Map(),
-      backgroundAgentToolIds: new Set(),
-      isWaiting: false,
-      permissionSent: false,
-      hadToolsInTurn: false,
-      hookDelivered: false,
+      jsonlFile: sidecar.jsonlPath,
       lastDataAt: Date.now(),
-      linesProcessed: 0,
-      seenUnknownRecordTypes: new Set(),
-      contextTokens: 0,
-      maxContextTokens: DEFAULT_MAX_CONTEXT_TOKENS,
       // Teammate-like linkage, but NO teamName: config polling must not touch these.
-      agentName: entry.name,
+      agentName: sidecar.name,
       leadAgentId: leadId,
-      spawnToolUseId: entry.toolUseId,
-    };
+      spawnToolUseId: spawnToolId,
+      worktree: lead.worktree,
+    });
 
     if (lead.palette !== undefined) {
       agent.palette = lead.palette;
-      agent.hueShift = lead.hueShift ?? 0;
+      agent.repeat = lead.repeat ?? 0;
     } else {
       assignPaletteIfNeeded(agent, agents);
     }
@@ -931,17 +939,17 @@ export function scanForBackgroundAgentFiles(
     persistAgents();
 
     console.log(
-      `[Pixel Agents] Background teammate detected: "${agent.agentName}" (Agent ${id}) for lead Agent ${leadId} (${path.basename(entry.jsonlPath)})`,
+      `[Pixel Agents] Background teammate detected: "${agent.agentName}" (Agent ${id}) for lead Agent ${leadId} (${path.basename(sidecar.jsonlPath)})`,
     );
 
     // The transient Subtask sub-character is superseded by this real character.
-    agents.broadcast({ type: 'subagentClear', id: leadId, parentToolId: entry.toolUseId });
+    agents.broadcast({ type: 'subagentClear', id: leadId, parentToolId: spawnToolId });
 
     onAgentCreated?.(agent);
 
     startFileWatching(
       id,
-      entry.jsonlPath,
+      sidecar.jsonlPath,
       agents,
       fileWatchers,
       pollingTimers,
@@ -1084,9 +1092,9 @@ export function adoptExternalSessionFromHook(
 
     knownJsonlFiles.add(transcriptPath);
     const projectDir = path.dirname(transcriptPath);
-    const folderName =
-      folderNameResolver?.({ cwd, projectDir }) ??
-      folderNameFromProjectDir(path.basename(projectDir));
+    const directoryName =
+      directoryNameResolver?.({ cwd, projectDir }) ??
+      directoryNameFromProjectDir(path.basename(projectDir));
 
     adoptExternalSession(
       transcriptPath,
@@ -1098,60 +1106,87 @@ export function adoptExternalSessionFromHook(
       waitingTimers,
       permissionTimers,
       persistAgents,
-      folderName,
+      directoryName,
+      cwd,
     );
 
     const adoptedAgent = [...agents.values()].find((a) => pathsMatch(a.jsonlFile, transcriptPath));
     if (adoptedAgent && debug) {
       console.log(
-        `[Pixel Agents] Hook: Agent ${adoptedAgent.id} - detected external session ${path.basename(transcriptPath)}${adoptedAgent.folderName ? ` (${adoptedAgent.folderName})` : ''}`,
+        `[Pixel Agents] Hook: Agent ${adoptedAgent.id} - detected external session ${path.basename(transcriptPath)}${adoptedAgent.directoryName ? ` (${adoptedAgent.directoryName})` : ''}`,
       );
     }
     if (adoptedAgent) {
       adoptedAgent.sessionId = sessionId;
       adoptedAgent.hookDelivered = true;
+      if (cwd) adoptedAgent.cwd = cwd;
       onAgentCreated?.(adoptedAgent);
     }
   } else {
     // Hooks-only provider (OpenCode, Copilot): no transcript file, all state from hooks
     const id = nextAgentIdRef.current++;
-    const folderName = folderNameResolver?.({ cwd }) ?? (cwd ? path.basename(cwd) : undefined);
-    const agent: AgentState = {
+    const located = worktreeAttribution(cwd, undefined);
+    const directoryName =
+      located?.directoryName ??
+      directoryNameResolver?.({ cwd }) ??
+      (cwd ? path.basename(cwd) : undefined);
+    const agent = createAgentState({
       id,
       sessionId,
-      terminalRef: undefined,
       isExternal: true,
       projectDir: cwd,
       jsonlFile: '',
-      fileOffset: 0,
-      lineBuffer: '',
-      activeToolIds: new Set(),
-      activeToolStatuses: new Map(),
-      activeToolNames: new Map(),
-      activeSubagentToolIds: new Map(),
-      activeSubagentToolNames: new Map(),
-      backgroundAgentToolIds: new Set(),
-      isWaiting: false,
-      permissionSent: false,
-      hadToolsInTurn: false,
       hookDelivered: true,
       hooksOnly: true,
       lastDataAt: Date.now(),
-      linesProcessed: 0,
-      seenUnknownRecordTypes: new Set(),
-      folderName,
-      contextTokens: 0,
-      maxContextTokens: DEFAULT_MAX_CONTEXT_TOKENS,
-    };
+      directoryName,
+      worktree: located?.worktree,
+      cwd: cwd || undefined,
+    });
     assignPaletteIfNeeded(agent, agents);
     agents.set(id, agent);
     persistAgents();
     if (debug) {
       console.log(
-        `[Pixel Agents] Hook: Agent ${id} - detected hooks-only external session${folderName ? ` (${folderName})` : ''}`,
+        `[Pixel Agents] Hook: Agent ${id} - detected hooks-only external session${directoryName ? ` (${directoryName})` : ''}`,
       );
     }
     onAgentCreated?.(agent);
+  }
+}
+
+/**
+ * Where to start reading a transcript an agent is newly attached to: the start
+ * for a file we just watched come to life, the end for anything older.
+ *
+ * The external scanner runs every EXTERNAL_SCAN_INTERVAL_MS. A freshly-created
+ * session writes its first records in the gap between scanner ticks (typical
+ * mock-claude scenarios: tool_use at t=1s, scanner ticks at t=3s). If we
+ * unconditionally skip to the end of the file, those pre-adoption records
+ * are silently discarded — the agent character appears but its tool history
+ * and active tools never surface, producing a "stuck on Idle" UI and flaky
+ * e2e failures whose mode depends entirely on scanner-tick alignment. A /clear
+ * transcript is new the same way.
+ *
+ * Older files are sessions with a past: an adopted session the user already
+ * had running, or a --resume / /resume, which reopens the session's EXISTING
+ * transcript. Replaying those flashes every past tool through the UI and, worse,
+ * resurrects background spawns whose completion the harness never wrote (the
+ * process died with them): they come back as characters that never leave.
+ *
+ * Heuristic: a file whose birthtime is inside the scan window (2× the interval,
+ * for one missed tick of margin) is fresh. birthtimeMs is reliable on macOS
+ * APFS, Windows NTFS, and modern Linux ext4. On filesystems that don't track
+ * it, Node returns the epoch (0) — treated as very old, so we skip to the end.
+ * A file that doesn't exist yet is read from the start.
+ */
+export function initialReadOffset(jsonlFile: string): number {
+  try {
+    const stat = fs.statSync(jsonlFile);
+    const ageMs = stat.birthtimeMs > 0 ? Date.now() - stat.birthtimeMs : Number.POSITIVE_INFINITY;
+    return ageMs <= EXTERNAL_SCAN_INTERVAL_MS * 2 ? 0 : stat.size;
+  } catch {
+    return 0;
   }
 }
 
@@ -1166,64 +1201,24 @@ function adoptExternalSession(
   permissionTimers: Map<number, ReturnType<typeof setTimeout>>,
 
   persistAgents: () => void,
-  folderName?: string,
+  directoryName?: string,
+  cwd?: string,
 ): void {
   const id = nextAgentIdRef.current++;
-  // Decide whether to replay the existing file content or skip to its end.
-  //
-  // The external scanner runs every EXTERNAL_SCAN_INTERVAL_MS. A freshly-created
-  // session writes its first records in the gap between scanner ticks (typical
-  // mock-claude scenarios: tool_use at t=1s, scanner ticks at t=3s). If we
-  // unconditionally skip to the end of the file, those pre-adoption records
-  // are silently discarded — the agent character appears but its tool history
-  // and active tools never surface, producing a "stuck on Idle" UI and flaky
-  // e2e failures whose mode depends entirely on scanner-tick alignment.
-  //
-  // Heuristic: a file whose birthtime is inside the scan window (2× the
-  // interval, for one missed tick of margin) is "a session we just watched
-  // come to life" — replay it from the start so no records are lost. Older
-  // files are ongoing sessions the user already had running before adoption;
-  // for those we keep the original skip-to-end behavior so an hours-long
-  // session doesn't flash hundreds of past tool overlays through the UI.
-  //
-  // birthtimeMs is reliable on macOS APFS, Windows NTFS, and modern Linux
-  // ext4. On filesystems that don't track it, Node returns the epoch (0) —
-  // we treat that as "very old" and skip to end, matching prior behavior.
-  let fileOffset = 0;
-  try {
-    const stat = fs.statSync(jsonlFile);
-    const ageMs = stat.birthtimeMs > 0 ? Date.now() - stat.birthtimeMs : Number.POSITIVE_INFINITY;
-    const freshnessWindowMs = EXTERNAL_SCAN_INTERVAL_MS * 2;
-    fileOffset = ageMs <= freshnessWindowMs ? 0 : stat.size;
-  } catch {
-    /* start from beginning if stat fails */
-  }
-  const agent: AgentState = {
+  const fileOffset = initialReadOffset(jsonlFile);
+  // In a Directory's worktree: the Directory's agent, wearing the worktree.
+  const located = worktreeAttribution(cwd, projectDir);
+  const agent = createAgentState({
     id,
     sessionId: path.basename(jsonlFile, '.jsonl'),
-    terminalRef: undefined,
     isExternal: true,
     projectDir,
     jsonlFile,
     fileOffset,
-    lineBuffer: '',
-    activeToolIds: new Set(),
-    activeToolStatuses: new Map(),
-    activeToolNames: new Map(),
-    activeSubagentToolIds: new Map(),
-    activeSubagentToolNames: new Map(),
-    backgroundAgentToolIds: new Set(),
-    isWaiting: false,
-    permissionSent: false,
-    hadToolsInTurn: false,
-    hookDelivered: false,
     lastDataAt: Date.now(),
-    linesProcessed: 0,
-    seenUnknownRecordTypes: new Set(),
-    folderName,
-    contextTokens: 0,
-    maxContextTokens: DEFAULT_MAX_CONTEXT_TOKENS,
-  };
+    directoryName: located?.directoryName ?? directoryName,
+    worktree: located?.worktree,
+  });
 
   assignPaletteIfNeeded(agent, agents);
   agents.set(id, agent);
@@ -1263,11 +1258,22 @@ export function startExternalSessionScanning(
   watchAllSessionsRef?: { current: boolean },
   hooksEnabledRef?: { current: boolean },
 ): ReturnType<typeof setInterval> {
+  seedWorktreeFamilyDirs(currentFamilyDirs(), (file) => {
+    knownJsonlFiles.add(file);
+    try {
+      dismissalTracker!.seedMtime(file, fs.statSync(file).mtimeMs);
+    } catch {
+      /* ignore */
+    }
+  });
   return setInterval(() => {
     // Scan all tracked project dirs in both hooks and heuristic modes. Hooks are
     // a fast path for producers that emit hook events; polling remains the
     // discovery path for workspace JSONL sessions created without hooks.
-    for (const dir of trackedProjectDirs) {
+    // A tracked dir's worktrees (and every Directory's) are scanned with them.
+    // One reading of the Directories per tick, shared by every dir it asks about.
+    const hashes = familyHashes(trackedProjectDirs);
+    for (const dir of [...trackedProjectDirs, ...currentFamilyDirs(hashes)]) {
       scanExternalDir(
         dir,
         knownJsonlFiles,
@@ -1284,6 +1290,7 @@ export function startExternalSessionScanning(
     // If "Watch All Sessions" is ON, also scan all global project dirs
     if (watchAllSessionsRef?.current) {
       scanGlobalProjectDirs(
+        hashes,
         knownJsonlFiles,
         nextAgentIdRef,
         agents,
@@ -1324,6 +1331,11 @@ export function scanExternalDir(
   }
 
   const now = Date.now();
+
+  // An agent's own transcript, or one its session moved to here (EnterWorktree
+  // / ExitWorktree), before anything else: seeded, known or not, never a new
+  // session.
+  files = files.filter((file) => !claimedByAgent(file, agents));
 
   // If an internal agent in this projectDir is still waiting for its JSONL file
   // (file doesn't exist), skip all adoptions. The agent may have done /resume,
@@ -1380,18 +1392,6 @@ export function scanExternalDir(
     // Skip files recently dismissed by the user (closed via X).
     // isDismissed() handles the 3-minute cooldown and auto-expires old entries.
     if (dismissalTracker!.isDismissed(file)) continue;
-
-    // Check if already tracked by an agent (normalize paths for comparison).
-    // This prevents the external scanner from adopting /clear files (already
-    // reassigned to a terminal agent) while allowing untracked files through.
-    let tracked = false;
-    for (const agent of agents.values()) {
-      if (pathsMatch(agent.jsonlFile, file)) {
-        tracked = true;
-        break;
-      }
-    }
-    if (tracked) continue;
 
     // WITH HOOKS ON, teammate sessions belong to team discovery, not to generic
     // external adoption. Newer harnesses run each spawned agent as its own
@@ -1465,8 +1465,8 @@ export function scanExternalDir(
   }
 }
 
-/** Derive a readable folder name from the Claude project dir hash. */
-function folderNameFromProjectDir(dirName: string): string {
+/** Derive a readable Directory name from the Claude project dir hash. */
+function directoryNameFromProjectDir(dirName: string): string {
   const parts = dirName.replace(/^-+/, '').split('-');
   return parts[parts.length - 1] || dirName;
 }
@@ -1474,6 +1474,8 @@ function folderNameFromProjectDir(dirName: string): string {
 /** Scan every session root the active provider exposes for active sessions
  *  (global discovery — powers the "Watch All Sessions" toggle). */
 function scanGlobalProjectDirs(
+  /** This tick's familyHashes: which dirs are already tracked as a family. */
+  hashes: ReadonlySet<string>,
   knownJsonlFiles: Set<string>,
   nextAgentIdRef: { current: number },
   agents: AgentStateStore,
@@ -1502,7 +1504,7 @@ function scanGlobalProjectDirs(
   const now = Date.now();
   for (const dirPath of projectDirs) {
     // Skip directories already tracked by workspace scanning
-    if (isTrackedProjectDir(dirPath)) continue;
+    if (isTrackedProjectDir(dirPath, hashes)) continue;
 
     let files: string[];
     try {
@@ -1533,12 +1535,12 @@ function scanGlobalProjectDirs(
         continue;
       }
 
-      const folderName =
-        folderNameResolver?.({ projectDir: dirPath }) ??
-        folderNameFromProjectDir(path.basename(dirPath));
+      const directoryName =
+        directoryNameResolver?.({ projectDir: dirPath }) ??
+        directoryNameFromProjectDir(path.basename(dirPath));
       knownJsonlFiles.add(file);
       console.log(
-        `[Pixel Agents] Watcher: detected global session ${path.basename(file)} (${folderName})`,
+        `[Pixel Agents] Watcher: detected global session ${path.basename(file)} (${directoryName})`,
       );
       adoptExternalSession(
         file,
@@ -1550,7 +1552,7 @@ function scanGlobalProjectDirs(
         waitingTimers,
         permissionTimers,
         persistAgents,
-        folderName,
+        directoryName,
       );
     }
   }
@@ -1580,6 +1582,12 @@ export function startStaleExternalAgentCheck(
         fs.statSync(agent.jsonlFile);
         // File still exists — keep the agent alive regardless of mtime
       } catch {
+        // Moved, not deleted (EnterWorktree / ExitWorktree): follow it.
+        const moved = findMovedTranscript(agent, hookProvider?.getAllSessionRoots?.() ?? []);
+        if (moved && agentMovedCallback) {
+          agentMovedCallback(id, { transcriptPath: moved });
+          continue;
+        }
         // File deleted — remove agent
         toRemove.push(id);
       }
@@ -1620,20 +1628,31 @@ export function reassignAgentToFile(
   }
   pollingTimers.delete(agentId);
 
-  // Clear activity
+  // Clear activity. The session was replaced, no prompt was sent: read as a
+  // turn starting, a /clear left the agent marked active until its next turn
+  // ended.
   cancelWaitingTimer(agentId, waitingTimers);
   cancelPermissionTimer(agentId, permissionTimers);
-  clearAgentActivity(agent, agentId, agents, permissionTimers);
+  clearAgentActivity(agent, agentId, agents, permissionTimers, 'over');
 
   // Permanently dismiss old file so scanners never re-adopt it as external
   dismissalTracker!.permanentlyDismiss(agent.jsonlFile);
 
   // Swap to new file (update sessionId for hook registration).
   // Keep hookDelivered — if hooks worked before /clear, they'll work after.
+  const previousSession = agent.sessionId;
   agent.sessionId = path.basename(newFilePath, '.jsonl');
+  // Same agent, same process: the Worktrees its old session held stay its own.
+  carrySession(previousSession, agent.sessionId);
   agent.jsonlFile = newFilePath;
-  agent.fileOffset = 0;
+  // A /clear file is new and read whole; a resumed session's file is its old
+  // transcript, read from the end (initialReadOffset says why).
+  agent.fileOffset = initialReadOffset(newFilePath);
   agent.lineBuffer = '';
+  // Read whole, the new file is a fresh session (/clear): its context starts
+  // empty, a real 0 until its first turn says otherwise. A resumed session
+  // keeps its gauge, its context came back with it.
+  if (agent.fileOffset === 0) clearContextUsage(agentId, agents);
   persistAgents();
 
   // Start watching new file
